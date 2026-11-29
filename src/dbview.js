@@ -22,7 +22,37 @@
 
     // ─── תצוגות ──────────────────────────────────────────────────────
 
+    // ─── מצב שחזור והשהיה (plugin.setRestoreState / plugin.suspended / plugin.resumed) ───────────
+    // מצב שאינו null מאפשר למארח לפנות את הכרטיסייה במנוחה. בזמן הורדה/חילוץ/retry (נעילה פעילה) שולחים null כדי שלא
+    // יפונה באמצע עבודה. המצב קטן: view, שאילתה וענפים פתוחים בלבד.
+    let currentView = 'db', restoreT = null, uiSuspended = false;
+    function restorePayload() {
+        const t = window.txtRestore ? window.txtRestore.get() : null;
+        return Object.assign({ v: currentView }, t || {});
+    }
+    function syncRestoreState(now) {
+        clearTimeout(restoreT);
+        const send = () => {
+            if (typeof Otzaria === 'undefined') return;
+            const coord = window.opCoordinator;
+            const busy = downloading || (coord && coord.busy);
+            try {
+                Promise.resolve(Otzaria.call('plugin.setRestoreState', { state: busy ? null : restorePayload() })).catch(() => {});
+            } catch { /* מארח ישן: אין תמיכה */ }
+        };
+        if (now === true) send(); else restoreT = setTimeout(send, 400);
+    }
+    window.syncRestoreState = syncRestoreState;
+
+    function applyRestore(r) {
+        const st = r && r.state;
+        if (!st || typeof st !== 'object') return;
+        if (window.txtRestore) window.txtRestore.apply(st);
+        if (st.v === 'txt' || st.v === 'help') showView(st.v);
+    }
+
     function showView(name) {
+        currentView = name;
         for (const key of ['db', 'help', 'txt']) {
             const el = $('view-' + key);
             if (el) el.hidden = key !== name;
@@ -33,6 +63,7 @@
         if (name === 'txt' && typeof window.ensureTxtInitialized === 'function') window.ensureTxtInitialized();
         if (name === 'help') loadHelpImages();
         syncTimer();
+        syncRestoreState();
     }
     window.showView = showView;
 
@@ -248,7 +279,7 @@
         clearInterval(timer);
         timer = null;
         const view = $('view-db');
-        if (downloading && !document.hidden && view && !view.hidden) {
+        if (downloading && !document.hidden && !uiSuspended && view && !view.hidden) {
             paintElapsed();
             timer = setInterval(paintElapsed, 1000);
         }
@@ -260,6 +291,7 @@
         $('db-download-btn').disabled = busy;
         $('db-pick-btn').disabled = busy;
         $('db-progress').style.display = busy ? 'block' : 'none';
+        syncRestoreState();
         if (busy) {
             $('db-progress-text').textContent = text || 'מוריד...';
             t0 = Date.now();
@@ -459,8 +491,9 @@
         return initPromise;
     }
 
-    function onBoot() {
+    function onBoot(p) {
         bootSeen = true;
+        try { if (p && p.restore) applyRestore(p.restore); } catch { /* שחזור אינו קריטי */ }
         if (!dbInfo) initPromise = null;
         init();
     }
@@ -479,7 +512,11 @@
         wireHelpImages();
         renderFolder();
 
-        if (window.Otzaria) Otzaria.on('plugin.boot', onBoot);
+        if (window.Otzaria) {
+            Otzaria.on('plugin.boot', onBoot);
+            Otzaria.on('plugin.suspended', () => { uiSuspended = true; syncTimer(); syncRestoreState(true); });
+            Otzaria.on('plugin.resumed', () => { uiSuspended = false; syncTimer(); });
+        }
         setTimeout(() => {
             if (typeof Otzaria !== 'undefined') init();
             else { dbInfoError = 'התוסף פועל רק בתוך אוצריא'; renderInfo(); }

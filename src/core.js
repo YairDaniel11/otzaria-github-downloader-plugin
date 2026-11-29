@@ -112,7 +112,7 @@
         const job = h.job;
 
         async function downloadFile(url, destPath) {
-            const r = await withRetry(() => h.call('network.download', { url, destPath }), { job, rand: h.rand, base: h.base });
+            const r = await withRetry(() => h.call('network.download', { url, destPath, resume: true }), { job, rand: h.rand, base: h.base });
             if (r.success || r.cancelled) return r;
             return { ...r, timeout: r.kind === 'timeout', message: r.kind === 'timeout' ? 'timeout' : r.message };
         }
@@ -131,21 +131,33 @@
             const zipPath = destFolder + '/' + node.zip;
             const extractPath = destFolder + '/' + node.path;
             const hadHash = !!h.hadHash(node);
-            h.progress(`${h.counter ? h.counter() : ''} מוריד: ${node.name}...`);
-            h.activity(true);
-            const dl = await downloadFile(node.downloadUrl, zipPath);
-            if (!dl.success) {
-                h.activity(false);
-                if (!dl.cancelled && FATAL_KINDS.has(dl.kind)) job.fatal = { kind: dl.kind, msg: dl.message };
-                return { ok: false, timeout: !!dl.timeout, cancelled: !!dl.cancelled, kind: dl.kind, msg: dl.message };
+            // ארכיון שנשמר מריצה קודמת (חילוץ שנכשל מסיבה זמנית) ושזהותו (hash של המניפסט) עדיין תואמת — לא מורידים שוב.
+            const cached = h.cache ? await h.cache.has(destFolder, node, zipPath) : false;
+            if (!cached) {
+                h.progress(`${h.counter ? h.counter() : ''} מוריד: ${node.name}...`);
+                h.activity(true);
+                const dl = await downloadFile(node.downloadUrl, zipPath);
+                if (!dl.success) {
+                    h.activity(false);
+                    if (!dl.cancelled && FATAL_KINDS.has(dl.kind)) job.fatal = { kind: dl.kind, msg: dl.message };
+                    return { ok: false, timeout: !!dl.timeout, cancelled: !!dl.cancelled, kind: dl.kind, msg: dl.message };
+                }
             }
 
             h.progress(`${h.counter ? h.counter() : ''} מחלץ: ${node.name}...`);
+            h.activity(true);
             let ext;
             try { ext = await extractZip(zipPath, extractPath); }
             finally { h.activity(false); }
-            // הארכיון נמחק אחרי ההתקנה, או כשהוחלט שאין טעם להשאירו (כשל סופי/ביטול) — לא נצבר בדיסק.
-            await Promise.resolve(h.call('fs.deleteFile', { path: zipPath })).catch(() => {});
+            // הארכיון נמחק אחרי התקנה מוצלחת, או כשהוא פגום/התיישן. בכשל חילוץ זמני (דיסק מלא, פג-זמן, ביטול) הוא נשמר
+            // (בכפוף למכסה) כדי שהניסיון הבא לא יוריד שוב.
+            const keep = !ext.success && h.cache && ext.kind !== 'corrupt' && ext.kind !== 'path' && ext.kind !== 'permission';
+            if (keep) {
+                await Promise.resolve(h.cache.keep(destFolder, node, zipPath)).catch(() => {});
+            } else {
+                if (h.cache) await Promise.resolve(h.cache.drop(destFolder, node)).catch(() => {});
+                await Promise.resolve(h.call('fs.deleteFile', { path: zipPath })).catch(() => {});
+            }
             if (!ext.success) {
                 if (!ext.cancelled && FATAL_KINDS.has(ext.kind)) job.fatal = { kind: ext.kind, msg: ext.message };
                 return { ok: false, cancelled: !!ext.cancelled, kind: ext.kind, msg: ext.cancelled ? undefined : 'חילוץ נכשל — ' + ext.message };
@@ -318,8 +330,67 @@
         return { status: meta.status, ok: meta.ok, headers: meta.headers, body };
     }
 
+    /// האם המניפסט מוכיח שתוכן האב מיוצג כולו בילדיו (אין קבצים ישירים באב). שדות שהיצרן יכול לפרסם:
+    /// `selfFiles === 0` או `coversChildren === true`. בלי אחד מהם — אין הוכחה, ואין לסמן אב כמעודכן רק בגלל הילדים.
+    function coverageProven(item) {
+        return !!item && (item.selfFiles === 0 || item.coversChildren === true);
+    }
+
+    // ─── cache של ארכיוני ZIP שנשמרו (שימור בין ריצות) ─────────────
+
+    /// רשומות { "יעד|zip": { zipPath, hash, at } }. זהות התוכן = ה-hash של הפריט במניפסט (לא שם הקובץ לבדו):
+    /// שינוי hash פוסל את הרשומה ומוחק את הארכיון, כך שלא מחברים בתים משתי גרסאות.
+    /// המכסה: מספר רשומות מרבי לכל יעד וגיל מרבי. (אין API לגודל קובץ בתיקיית משתמש, ולכן המכסה היא במספר ובגיל.)
+    /// storage: { load(): Promise<object>, save(obj): Promise }, del(path): Promise (מחיקת קובץ).
+    function createZipCache({ load, save, del, now = Date.now, maxPerDest = 3, maxAgeMs = 7 * 24 * 3600 * 1000 }) {
+        let data = null;
+        const keyOf = (dest, node) => normalizeFolder(dest) + '|' + (node.zip || node.path);
+        async function get() {
+            if (data) return data;
+            let d = null;
+            try { d = await load(); } catch { /* אין */ }
+            data = d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+            return data;
+        }
+        const persist = async () => { try { await save(data); } catch { /* לא קריטי: במקרה הגרוע יורד שוב */ } };
+        return {
+            /// האם קיים ארכיון תקף. רשומה שהתיישנה/ששונה ה-hash שלה נמחקת (מהקובץ ומהרשומות).
+            async has(dest, node, zipPath) {
+                const d = await get();
+                const k = keyOf(dest, node), e = d[k];
+                if (!e) return false;
+                if (e.hash === node.hash && node.hash && now() - e.at < maxAgeMs && e.zipPath === zipPath) return true;
+                delete d[k];
+                await Promise.resolve(del(e.zipPath)).catch(() => {});
+                await persist();
+                return false;
+            },
+            async keep(dest, node, zipPath) {
+                const d = await get();
+                if (!node.hash) { await Promise.resolve(del(zipPath)).catch(() => {}); return; }   // בלי זהות — לא משמרים
+                d[keyOf(dest, node)] = { zipPath, hash: node.hash, at: now() };
+                // מכסה ליעד הנוכחי: מוחקים את הישנים ביותר (ואת אלה שפג תוקפם).
+                const dn = normalizeFolder(dest) + '|';
+                const mine = Object.entries(d).filter(([k]) => k.startsWith(dn)).sort((a, b) => b[1].at - a[1].at);
+                for (let i = 0; i < mine.length; i++) {
+                    if (i >= maxPerDest || now() - mine[i][1].at >= maxAgeMs) {
+                        delete d[mine[i][0]];
+                        await Promise.resolve(del(mine[i][1].zipPath)).catch(() => {});
+                    }
+                }
+                await persist();
+            },
+            async drop(dest, node) {
+                const d = await get();
+                const k = keyOf(dest, node);
+                if (k in d) { delete d[k]; await persist(); }
+            },
+            size() { return data ? Object.keys(data).length : 0; },
+        };
+    }
+
     const api = {
-        createCoordinator, classifyFailure, backoffMs, withRetry, createEngine,
+        createZipCache, coverageProven, createCoordinator, classifyFailure, backoffMs, withRetry, createEngine,
         RETRYABLE, FALLBACK_KINDS, FATAL_KINDS,
         buildIndex, sanitizeManifest, normalizeFolder, migrateLegacyHashes,
         createSingleFlight, createTtlCache, readBounded,

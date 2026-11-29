@@ -88,3 +88,43 @@ test('maxTFor: הזמן המרבי של האוסף (להורדה ראשונה)',
     assert.equal(R.maxTFor(entries, 'א'), 40);
     assert.equal(R.maxTFor(entries, 'ח'), 0);
 });
+
+test('indexRemovals: אותן תוצאות כמו סריקה, מיון יציב לפי t, ובלי סריקת כל הרשומות', () => {
+    const entries = [E(5, 'A/x/1.txt'), E(5, 'A/x/2.txt'), E(3, 'A/y.txt', 'B/y.txt'), E(9, 'C/z.txt')];
+    const idx = R.indexRemovals(entries);
+    for (const node of ['A', 'A/x', 'B', 'C', 'D']) {
+        for (const t of [0, 3, 5]) {
+            assert.deepEqual(R.pendingFor(idx, node, t), R.pendingFor(entries, node, t), node + ':' + t);
+        }
+        assert.equal(R.maxTFor(idx, node), R.maxTFor(entries, node));
+    }
+    // רשומות עם t זהה נשמרות בסדר המקור
+    assert.deepEqual(R.pendingFor(idx, 'A/x', 0).map(e => e.path), ['A/x/1.txt', 'A/x/2.txt']);
+});
+
+test('applyRemovals keepFailures: הזמן מתקדם, הכשלים מוחזרים, וניסיון חוזר מוחק רק אותם', async () => {
+    const entries = [E(1, 'S/a.txt'), E(2, 'S/b.txt'), E(3, 'S/c.txt')];
+    const deleted = [];
+    let failB = true;
+    const call = async (m, p) => {
+        if (p.path.endsWith('b.txt') && failB) return { success: false, error: 'io error' };
+        deleted.push(p.path);
+        return { success: true };
+    };
+    const r = await R.applyRemovals({ entries: R.indexRemovals(entries), nodePath: 'S', destFolder: '/d', appliedT: 0, call, keepFailures: true });
+    assert.equal(r.appliedT, 3);
+    assert.deepEqual(r.failedPaths, ['S/b.txt']);
+    assert.equal(r.deleted, 2);
+    failB = false;
+    deleted.length = 0;
+    const again = await R.retryPending({ paths: r.failedPaths.concat(['../evil', '/abs']), destFolder: '/d', call });
+    assert.deepEqual(deleted, ['/d/S/b.txt']);   // רק מה שנכשל; נתיבים לא בטוחים נזרקים
+    assert.deepEqual(again.stillFailed, []);
+});
+
+test('applyRemovals keepFailures: אוצריא ישנה (unsupported) אינה מתקדמת ואינה יוצרת רשימת המתנה', async () => {
+    const r = await R.applyRemovals({ entries: [E(1, 'S/a.txt')], nodePath: 'S', destFolder: '/d', appliedT: 0, keepFailures: true,
+        call: async () => { throw new Error('unknown_method'); } });
+    assert.equal(r.appliedT, 0);
+    assert.deepEqual(r.failedPaths, []);
+});

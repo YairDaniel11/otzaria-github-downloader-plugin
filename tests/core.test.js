@@ -276,3 +276,83 @@ test('readBounded: גוף עצום נעצר בתקרה, Content-Length מוקד�
     await assert.rejects(C.readBounded(gen([{ type: 'response', status: 200, ok: true, headers: { 'content-length': '999999' } }]), 1000), /too_large/);
     await assert.rejects(C.readBounded(gen([]), 10), /no response/);
 });
+
+// ─── סעיף 7: שימור ZIP בין ריצות ומכסה ───────────────────────────
+
+function memCache(opts = {}) {
+    let stored = {};
+    const deleted = [];
+    let t = opts.t0 || 1000;
+    const cache = C.createZipCache({
+        load: async () => stored, save: async v => { stored = JSON.parse(JSON.stringify(v)); },
+        del: async p => { deleted.push(p); }, now: () => t, ...opts,
+    });
+    return { cache, deleted, advance: ms => { t += ms; }, get stored() { return stored; } };
+}
+const hnode = (path, hash) => ({ ...item(path), hash });
+
+test('zipCache: זהות לפי hash; hash שהשתנה או גיל חורג פוסלים ומוחקים את הארכיון', async () => {
+    const m = memCache({ maxAgeMs: 100 });
+    await m.cache.keep('C:/Books/', hnode('a', 'h1'), 'C:/Books//a.zip');
+    assert.equal(await m.cache.has('c:/Books', hnode('a', 'h1'), 'C:/Books//a.zip'), true);   // יעד מנורמל
+    assert.equal(await m.cache.has('c:/Books', hnode('a', 'h2'), 'C:/Books//a.zip'), false);
+    assert.deepEqual(m.deleted, ['C:/Books//a.zip']);
+    await m.cache.keep('/d', hnode('b', 'h1'), '/d/b.zip');
+    m.advance(500);
+    assert.equal(await m.cache.has('/d', hnode('b', 'h1'), '/d/b.zip'), false);
+    assert.ok(m.deleted.includes('/d/b.zip'));
+});
+
+test('zipCache: מכסה לכל יעד (הישנים נמחקים) ופריט בלי hash אינו נשמר', async () => {
+    const m = memCache({ maxPerDest: 2 });
+    for (const n of ['a', 'b', 'c']) { await m.cache.keep('/d', hnode(n, 'h'), `/d/${n}.zip`); m.advance(10); }
+    assert.equal(Object.keys(m.stored).length, 2);
+    assert.deepEqual(m.deleted, ['/d/a.zip']);
+    await m.cache.keep('/d', { ...item('z') }, '/d/z.zip');   // בלי hash
+    assert.equal(Object.keys(m.stored).length, 2);
+    assert.ok(m.deleted.includes('/d/z.zip'));
+});
+
+test('engine: כשל חילוץ זמני (דיסק מלא) משאיר ארכיון, והריצה הבאה לא מורידה שוב', async () => {
+    const m = memCache();
+    const node = hnode('x', 'H');
+    const run = async (extractOk) => {
+        const c = counter((method) => {
+            if (method === 'fs.extractZip') return extractOk ? { success: true } : { success: false, error: { message: 'No space left on device' } };
+            return { success: true };
+        });
+        const { engine } = makeEngine({ call: c.call, fatalHooks: { cache: m.cache } });
+        const r = await engine.downloadOneItem(node, '/d');
+        return { r, c };
+    };
+    const first = await run(false);
+    assert.equal(first.r.ok, false);
+    assert.equal(first.c.count('network.download'), 1);
+    assert.equal(first.c.count('fs.deleteFile'), 0);   // הארכיון נשמר
+    const second = await run(true);
+    assert.equal(second.r.ok, true);
+    assert.equal(second.c.count('network.download'), 0);   // שימוש חוזר, בלי הורדה
+    assert.equal(second.c.count('fs.deleteFile'), 1);      // ונמחק אחרי התקנה מוצלחת
+    assert.equal(Object.keys(m.stored).length, 0);
+});
+
+test('engine: ארכיון פגום נמחק ואינו נשמר; הורדה מבקשת resume', async () => {
+    const m = memCache();
+    const c = counter((method) => (method === 'fs.extractZip' ? { success: false, error: { message: 'invalid zip: bad CRC' } } : { success: true }));
+    const dl = [];
+    const call = async (method, p) => { if (method === 'network.download') dl.push(p); return c.call(method, p); };
+    const { engine } = makeEngine({ call, fatalHooks: { cache: m.cache } });
+    const r = await engine.downloadOneItem(hnode('y', 'H'), '/d');
+    assert.equal(r.ok, false);
+    assert.equal(c.count('fs.deleteFile'), 1);
+    assert.equal(Object.keys(m.stored).length, 0);
+    assert.equal(dl[0].resume, true);
+});
+
+test('coverageProven: אב מסומן כמעודכן רק עם הוכחת כיסוי מהיצרן', () => {
+    assert.equal(C.coverageProven({ path: 'a' }), false);
+    assert.equal(C.coverageProven({ path: 'a', selfFiles: 3 }), false);
+    assert.equal(C.coverageProven({ path: 'a', selfFiles: 0 }), true);
+    assert.equal(C.coverageProven({ path: 'a', coversChildren: true }), true);
+    assert.equal(C.coverageProven(null), false);
+});

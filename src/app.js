@@ -276,11 +276,13 @@ async function fetchRemovals() {
 
 /// removed_files.json הוא רוב נפח המטא-דאטה (~1.9MB) ונחוץ רק בהתקנה, ולכן נטען רק אז, פעם אחת (בקשה משותפת).
 let removalsPromise = null;
+let removalsIndex = null;   // אינדקס לפי אוסף (Removals.indexRemovals), נבנה עם הטעינה
 function getRemovals() {
     if (!removalsPromise) {
         removalsPromise = fetchRemovals().then(list => {
             if (list === null) { removalsPromise = null; return currentRemovals; }   // כשל: לא נשמר, ננסה שוב בהתקנה הבאה
             currentRemovals = list;
+            removalsIndex = typeof Removals !== 'undefined' ? Removals.indexRemovals(list) : null;
             return list;
         });
     }
@@ -379,7 +381,33 @@ async function initTxt() {
     renderLinksCard();
     if (!txtWired) { txtWired = true; initSearch(); }
     await initFilterBtn();
+    if (pendingRestore) {   // שחזור אחרי פינוי/טעינה מחדש: ענפים פתוחים ושאילתה
+        const r = pendingRestore; pendingRestore = null;
+        expandedPaths = new Set(r.exp);
+        const inp = document.getElementById('search-input');
+        if (r.q && inp) { inp.value = r.q; renderSearchResults(r.q); } else renderTree();
+    }
     return true;
+}
+
+// מצב שחזור קטן (view/שאילתה/ענפים פתוחים; בלי metadata או תמונות). dbview.js שומר אותו דרך plugin.setRestoreState.
+let pendingRestore = null;
+window.txtRestore = {
+    get() {
+        const q = (document.getElementById('search-input')?.value || '').trim().slice(0, 200);
+        return { q, exp: [...expandedPaths].slice(0, 300) };
+    },
+    apply(st) {
+        if (!st || typeof st !== 'object') return;
+        pendingRestore = {
+            q: typeof st.q === 'string' ? st.q.slice(0, 200) : '',
+            exp: Array.isArray(st.exp) ? st.exp.filter(x => typeof x === 'string').slice(0, 300) : [],
+        };
+    },
+};
+// השהיה (plugin.suspended): מבטלים תזמוני ממשק ממתינים; חזרה (plugin.resumed) מציירת רק מה שנחוץ.
+if (window.Otzaria) {
+    Otzaria.on('plugin.suspended', () => { clearTimeout(searchTimer); });
 }
 
 if (window.Otzaria) {
@@ -722,21 +750,64 @@ async function setRemovedApplied(all) {
 async function cleanupRemovedFiles(node, destFolder, hadHash) {
     if (typeof Removals === 'undefined' || typeof Otzaria === 'undefined') return;
     await getRemovals();   // נטען עצלות, בהתקנה הראשונה בלבד
-    if (!currentRemovals.length) return;
+    if (!currentRemovals.length || !removalsIndex) return;
     const all = await getRemovedApplied();
     const key = destFolder + '|' + node.path;
     if (!hadHash) {
-        const t = Removals.maxTFor(currentRemovals, node.path);
+        const t = Removals.maxTFor(removalsIndex, node.path);
         if (t > (all[key] || 0)) { all[key] = t; await setRemovedApplied(all); }
         return;
     }
+    const call = (m, p) => Otzaria.call(m, p);
     const r = await Removals.applyRemovals({
-        entries: currentRemovals, nodePath: node.path, destFolder,
-        appliedT: all[key] || 0, call: (m, p) => Otzaria.call(m, p),
+        entries: removalsIndex, nodePath: node.path, destFolder,
+        appliedT: all[key] || 0, call, keepFailures: true,
     });
     if (r.appliedT > (all[key] || 0)) { all[key] = r.appliedT; await setRemovedApplied(all); }
+    // מחיקות שנכשלו נשמרות כרשימת המתנה (ולא גורמות להורדה חוזרת של ה-ZIP): ינוסו שוב בתחילת הפעולה הבאה ביעד.
+    if (r.failedPaths.length) await addPendingRemovals(key, r.failedPaths);
     removedThisRun += r.deleted;
     if (r.deleted || r.failed) console.log(`ניקוי "${node.name}": נמחקו ${r.deleted}, לא נמצאו ${r.missing}, נכשלו ${r.failed}${r.unsupported ? ' (אוצריא ישנה מדי למחיקה)' : ''}`);
+}
+
+// ─── מחיקות ממתינות (נכשלו בעבר) ──────────────────────────────────
+// { "יעד|אוסף": [נתיבים יחסיים] }. נרשם רק אחרי שהאוסף הותקן (הכלל "מוחקים רק אחרי שהחלופה הותקנה" נשמר), ולכן אפשר לנסות
+// שוב בלי ZIP. תקרה לכל אוסף, כדי שהרשימה לא תצבור ללא גבול.
+const PENDING_REMOVALS_MAX = 500;
+let pendingRemovalsCache = null;
+async function getPendingRemovals() {
+    if (pendingRemovalsCache) return pendingRemovalsCache;
+    try {
+        const d = (await Otzaria.call('storage.get', { key: 'removed_pending' }))?.data;
+        pendingRemovalsCache = d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+    } catch { return {}; }
+    return pendingRemovalsCache;
+}
+async function setPendingRemovals(all) {
+    pendingRemovalsCache = all;
+    try { await Otzaria.call('storage.set', { key: 'removed_pending', value: all }); } catch { /* לא קריטי */ }
+}
+async function addPendingRemovals(key, paths) {
+    const all = await getPendingRemovals();
+    all[key] = [...new Set([...(all[key] || []), ...paths])].slice(0, PENDING_REMOVALS_MAX);
+    await setPendingRemovals(all);
+}
+
+/// ניסיון חוזר של מחיקות שנכשלו בעבר ביעד [destFolder]. נקרא בתחילת פעולה (אחרי שהיעד אושר), גם כשאין מה להוריד.
+async function retryPendingRemovals(destFolder) {
+    if (typeof Removals === 'undefined' || typeof Otzaria === 'undefined') return;
+    const all = await getPendingRemovals();
+    const prefix = destFolder + '|';
+    let changed = false;
+    for (const key of Object.keys(all)) {
+        if (!key.startsWith(prefix)) continue;
+        const r = await Removals.retryPending({ paths: all[key], destFolder, call: (m, p) => Otzaria.call(m, p) });
+        removedThisRun += r.deleted;
+        if (r.unsupported) continue;
+        if (r.stillFailed.length) all[key] = r.stillFailed; else delete all[key];
+        changed = true;
+    }
+    if (changed) await setPendingRemovals(all);
 }
 
 /// תוספת להודעת הצלחה: כמה קבצים ישנים נמחקו (ומאפסת את המונה).
@@ -1044,6 +1115,7 @@ async function runDownloadSubset(nodes, parent, btn) {
 
     const destFolder = await resolveDestFolder(`בחר תיקייה לעדכון "${parent.name}"`);
     if (!destFolder) return;
+    await retryPendingRemovals(destFolder).catch(() => {});
 
     btn.disabled = true;
     const label = btn.textContent;
@@ -1100,6 +1172,9 @@ async function reconcileAncestors(node) {
         if (!anc) break;
         // ה-hash של אב שמכיל תיקייה מתעלמת כולל אותה — לא רושמים אותו.
         if (hasIgnoredInside(anc)) break;
+        // האב נרשם כמעודכן רק עם הוכחת כיסוי מהיצרן (ראו Core.coverageProven). היצרן אורז גם קבצים ישירים של האב, ולכן
+        // "כל הילדים מעודכנים" אינו מוכיח שהאב עצמו מעודכן. בלי הוכחה — נשאר "דורש עדכון" (שמרני), ולא מסומן בטעות.
+        if (!Core.coverageProven(anc)) break;
         const { added, updated } = changesInside(anc);
         if (added.length || updated.length) break;
         if (anc.hash) cachedHashes[statusKey(anc)] = anc.hash;
@@ -1393,6 +1468,7 @@ function initSearch() {
         const q = input.value.trim();
         clear.style.display = q ? 'block' : 'none';
         clearTimeout(searchTimer);
+        if (window.syncRestoreState) window.syncRestoreState();
         if (!q) { renderTree(); return; }
         searchTimer = setTimeout(() => {
             if (input.value.trim() === q) renderSearchResults(q);
@@ -1408,6 +1484,7 @@ function initSearch() {
     });
 }
 
+const RESULTS_PAGE = 150;   // שורות לעמוד בתוצאות חיפוש
 function renderSearchResults(query) {
     const q = query.trim().toLowerCase();
     const matches = searchRows.filter(r => r.hay.includes(q)).map(r => r.item);
@@ -1423,8 +1500,14 @@ function renderSearchResults(query) {
         return;
     }
 
+    // הצגה מדורגת: מציירים עמוד אחד, והשאר נטענים בלחיצה (בלי להסתיר תוצאות לצמיתות ובלי DOM של אלפי שורות).
+    let shown = 0;
+    const more = document.createElement('button');
+    more.className = 'dl-btn';
+    more.style.cssText = 'margin:10px auto;display:block;';
+    const renderMore = () => {
     const frag = document.createDocumentFragment();
-    matches.forEach(item => {
+    matches.slice(shown, shown + RESULTS_PAGE).forEach(item => {
         const row = document.createElement('div');
         row.className = 'tree-row';
         row.style.paddingRight = '14px';
@@ -1459,8 +1542,14 @@ function renderSearchResults(query) {
         wrapper.appendChild(row);
         frag.appendChild(wrapper);
     });
+    shown += RESULTS_PAGE;
+    if (more.parentNode) more.remove();
     container.appendChild(frag);
+    if (shown < matches.length) { more.textContent = `הצג עוד (${matches.length - shown})`; container.appendChild(more); }
     syncBusyUi();
+    };
+    more.onclick = renderMore;
+    renderMore();
 }
 
 // ─── תיקיית ההורדה ────────────────────────────────────────────────
@@ -1614,15 +1703,23 @@ async function withOperation(label, fn) {
 /// כפתורי ההורדה מנוטרלים בזמן פעולה (גם כפתורים שנוצרו מחדש בעקבות רינדור).
 function syncBusyUi() {
     const busy = coordinator.busy;
+    if (typeof window.syncRestoreState === 'function') window.syncRestoreState();
     document.querySelectorAll('#view-txt .dl-btn, #full-library-btn, #update-changes-btn')
         .forEach(b => { b.disabled = busy; });
 }
 
 /// מנוע הורדה/חילוץ של הפעולה הפעילה: מדיניות retry לפי סוג כשל, ארכיון אחד לכל הניסיונות, ו-fallback לילדים רק כשמוצדק.
+const zipCache = Core.createZipCache({
+    load: async () => (typeof Otzaria !== 'undefined' ? (await Otzaria.call('storage.get', { key: 'zip_cache' }))?.data : null),
+    save: async (v) => { if (typeof Otzaria !== 'undefined') await Otzaria.call('storage.set', { key: 'zip_cache', value: v }); },
+    del: (path) => Otzaria.call('fs.deleteFile', { path }),
+});
+
 function currentEngine() {
     const job = coordinator.active;
     return Core.createEngine({
         job,
+        cache: zipCache,
         call: (m, p) => Otzaria.call(m, p),
         children: n => manifestIndex.childrenOf(n.path),
         hasIgnoredInside, isIgnored,
@@ -1658,6 +1755,7 @@ async function runDownload(node, btn) {
 
     const destFolder = await resolveDestFolder(`בחר תיקייה להורדת "${node.name}"`);
     if (!destFolder) return;
+    await retryPendingRemovals(destFolder).catch(() => {});
 
     btn.disabled = true;
     btn.textContent = '...';
@@ -1723,6 +1821,7 @@ async function runDownloadAll(btn) {
     // היעד נבחר לפני חישוב התוכנית: מצב ההתקנה שייך ליעד, ואין להניח שמה שהורד לתיקייה אחרת קיים כאן.
     const destFolder = await resolveDestFolder('בחר תיקייה להורדת המאגר המלא');
     if (!destFolder) return;
+    await retryPendingRemovals(destFolder).catch(() => {});
 
     const rootItems = booksOnly(currentManifest).filter(item => item.depth === 0);
     if (!rootItems.length) return;
@@ -1792,6 +1891,7 @@ async function runDownloadUpdates(btn) {
 
     const destFolder = await resolveDestFolder('בחר תיקייה לעדכון הספרים');
     if (!destFolder) return;
+    await retryPendingRemovals(destFolder).catch(() => {});
 
     // רק פריטים שהורדו כבר (ביעד הזה) אבל ה-hash השתנה
     const toUpdate = booksOnly(currentManifest)
