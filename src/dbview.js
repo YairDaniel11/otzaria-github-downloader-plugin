@@ -18,6 +18,7 @@
     let dbFolderHint = null;      // התיקייה מההפעלה הקודמת, לתצוגה בלבד
     let downloading = false;
     let timer = null;
+    let t0 = 0;
 
     // ─── תצוגות ──────────────────────────────────────────────────────
 
@@ -28,6 +29,10 @@
         }
         const content = document.querySelector('#view-' + name + ' .app-content');
         if (content) content.scrollTop = 0;
+        // עבודה עצלה: נתוני TXT נטענים רק בכניסה הראשונה אליו, ותמונות העזרה רק בכניסה לעזרה.
+        if (name === 'txt' && typeof window.ensureTxtInitialized === 'function') window.ensureTxtInitialized();
+        if (name === 'help') loadHelpImages();
+        syncTimer();
     }
     window.showView = showView;
 
@@ -87,16 +92,31 @@
                 'עדיין לא צורף אליה. אפשר לנסות שוב מאוחר יותר, או להוריד ידנית מדף הגרסה. '));
             note.appendChild(linkButton('פתח את דף הגרסה', () => openReleasePage(dbInfo.pageUrl)));
             note.appendChild(document.createTextNode(' · '));
-            note.appendChild(linkButton('בדוק שוב', () => loadDbInfo()));
+            note.appendChild(linkButton('בדוק שוב', () => loadDbInfo({ force: true })));
             return;
         }
         note.appendChild(document.createTextNode(
             'פרטי הגרסה אינם זמינים כרגע' + (dbInfoError ? ' (' + dbInfoError + ')' : '') + '. '));
-        note.appendChild(linkButton('נסה שוב', () => loadDbInfo()));
+        note.appendChild(linkButton('נסה שוב', () => loadDbInfo({ force: true })));
     }
 
+    const infoFlight = Core.createSingleFlight();
+    const infoCache = Core.createTtlCache(5 * 60 * 1000);
+    let infoEtag = null;      // ETag של תשובת releases האחרונה, לבקשה מותנית (304 = בלי העברה ופענוח)
+    let infoPicked = null;    // התוצאה המפוענחת שהתאימה ל-infoEtag (לא נשמרת התשובה הגולמית)
+
     /// קוראת את רשימת ה-releases ובוחרת את הגבוה ביותר בתבנית db-v<N>. כשל אינו שגיאה: "לא זמין".
-    async function loadDbInfo() {
+    /// בקשות במקביל (אתחול + לחיצה על הורדה) חולקות בקשה אחת; תוצאה תקינה נשמרת 5 דקות. [force]: רענון יזום.
+    function loadDbInfo({ force = false } = {}) {
+        if (!force) {
+            const cached = infoCache.get();
+            if (cached) { dbInfo = cached; dbInfoError = ''; renderInfo(); return Promise.resolve(dbInfo); }
+        }
+        return infoFlight(() => fetchDbInfo());
+    }
+
+    async function fetchDbInfo() {
+        const gen = infoCache.nextGen();
         dbInfo = null;
         dbInfoError = '';
         $('db-info-note').textContent = 'טוען פרטי גרסה...';
@@ -105,10 +125,21 @@
         $('db-size-chip').textContent = 'טוען...';
         try {
             if (typeof Otzaria === 'undefined') throw new Error('התוסף פועל רק בתוך אוצריא');
-            const res = await fetchText(D.DB_RELEASES_URL, { headers: { Accept: 'application/vnd.github+json' } });
-            if (!res.ok) throw new Error(D.describeApiStatus(res.status) || `גיטאב החזיר שגיאה ${res.status}`);
-            dbInfo = D.pickLatestDbRelease(res.body);
-            if (!dbInfo) throw new Error('לא נמצאה גרסת מסד בגיטאב');
+            const headers = { Accept: 'application/vnd.github+json' };
+            if (infoEtag && infoPicked) headers['If-None-Match'] = infoEtag;
+            const res = await fetchText(D.DB_RELEASES_URL, { headers });
+            let info;
+            if (res.status === 304 && infoPicked) {
+                info = infoPicked;
+            } else {
+                if (!res.ok) throw new Error(D.describeApiStatus(res.status) || `גיטאב החזיר שגיאה ${res.status}`);
+                info = D.pickLatestDbRelease(res.body);
+                if (!info) throw new Error('לא נמצאה גרסת מסד בגיטאב');
+                const et = res.headers && (res.headers.etag || res.headers.ETag);
+                infoEtag = et || null;
+                infoPicked = et ? info : null;
+            }
+            if (infoCache.isCurrent(gen)) { dbInfo = info; infoCache.set(info); }   // תשובה ישנה אינה דורסת חדשה
         } catch (e) {
             dbInfo = null;
             dbInfoError = String(errorText(e) || '').replace(/^Exception:\s*/, '').slice(0, 120);
@@ -208,49 +239,53 @@
         el.style.display = 'block';
     }
 
+    function paintElapsed() {
+        $('db-progress-time').textContent = D.formatElapsed((Date.now() - t0) / 1000);
+    }
+
+    /// השעון רץ רק בזמן הורדה כשהמסך נראה: בלשונית מוסתרת או בתצוגה אחרת אין טיימר חוזר, והזמן מושלם מ-t0 בחזרה.
+    function syncTimer() {
+        clearInterval(timer);
+        timer = null;
+        const view = $('view-db');
+        if (downloading && !document.hidden && view && !view.hidden) {
+            paintElapsed();
+            timer = setInterval(paintElapsed, 1000);
+        }
+    }
+    document.addEventListener('visibilitychange', syncTimer);
+
     function setBusy(busy, text) {
         downloading = busy;
         $('db-download-btn').disabled = busy;
         $('db-pick-btn').disabled = busy;
         $('db-progress').style.display = busy ? 'block' : 'none';
-        clearInterval(timer);
         if (busy) {
             $('db-progress-text').textContent = text || 'מוריד...';
-            const t0 = Date.now();
-            $('db-progress-time').textContent = D.formatElapsed(0);
-            timer = setInterval(() => {
-                $('db-progress-time').textContent = D.formatElapsed((Date.now() - t0) / 1000);
-            }, 1000);
+            t0 = Date.now();
         }
+        syncTimer();
     }
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-    /// הורדה עם המשך (resume) וניסיונות חוזרים. מחזירה { ok } או { ok:false, message }.
-    async function downloadDb(url, destPath, version) {
-        let message = 'נכשל';
-        for (let i = 1; i <= ATTEMPTS; i++) {
+    /// הורדה עם המשך (resume) וניסיונות חוזרים לפי סוג הכשל (core.js): הרשאה/נתיב/דיסק/חסימת קצב/404 אינם נוסים שוב;
+    /// ניתוק ופג-זמן כן (עם resume), עם backoff תחום וביטול בהמתנה. מחזירה { ok } או { ok:false, message }.
+    async function downloadDb(url, destPath, version, job) {
+        const retryable = new Set([...Core.RETRYABLE, 'timeout']);
+        const r = await Core.withRetry(async (i) => {
             $('db-progress-text').textContent = i === 1
                 ? `מוריד את המסד (גרסה ${version})...`
                 : `מוריד את המסד (גרסה ${version}), ניסיון ${i} מתוך ${ATTEMPTS}, לרוב ממשיך מהנקודה שנעצרה...`;
-            let raw;
-            try {
-                const res = await Otzaria.call('network.download', { url, destPath, resume: true });
-                if (res?.success) return { ok: true };
-                raw = res?.error ?? 'נכשל';
-            } catch (e) {
-                raw = e;
-            }
-            const text = errorText(raw);
-            message = describeFetchError(raw);
-            if (/\b404\b|not[ _]found/i.test(text)) {
-                message = `קובץ המסד של גרסה ${version} לא נמצא ב-GitHub. ייתכן שהוא טרם פורסם. נסו שוב מאוחר יותר. (${text.slice(0, 120)})`;
-                break;   // ניסיון חוזר לא יעזור
-            }
-            if (text.includes('error.forbidden') || text.includes('error.permission_denied')) break;
-            if (i < ATTEMPTS) await sleep(3000 * i);
+            return Otzaria.call('network.download', { url, destPath, resume: true });
+        }, { attempts: ATTEMPTS, job, retryable });
+        if (r.success) return { ok: true };
+        if (r.cancelled) return { ok: false, message: 'ההורדה בוטלה.' };
+        const text = r.message || '';
+        if (r.kind === 'not_found') {
+            return { ok: false, message: `קובץ המסד של גרסה ${version} לא נמצא ב-GitHub. ייתכן שהוא טרם פורסם. נסו שוב מאוחר יותר. (${text.slice(0, 120)})` };
         }
-        return { ok: false, message };
+        return { ok: false, message: describeFetchError((r.code ? r.code + ': ' : '') + text) };
     }
 
     const startGuard = D.createGuard();
@@ -258,19 +293,29 @@
     /// נועלת מיד בכניסה (לפני כל await), כך שלחיצה כפולה לא מפעילה שני תהליכים, גם בזמן בחירת תיקייה.
     async function startDbDownload() {
         if (!startGuard.tryEnter()) return;
+        // מנעול משותף עם הורדות ה-TXT: לא רצות שתי פעולות כבדות במקביל.
+        const coord = window.opCoordinator;
+        const job = coord ? coord.tryAcquire('db') : null;
+        if (coord && !job) {
+            startGuard.leave();
+            clearNotices();
+            showError('הורדה אחרת מתבצעת כרגע (ספרי TXT). המתינו לסיומה או עצרו אותה.');
+            return;
+        }
         const dl = $('db-download-btn'), pick = $('db-pick-btn');
         dl.disabled = true;
         pick.disabled = true;
         try {
-            await runDbDownload();
+            await runDbDownload(job);
         } finally {
+            if (coord && job) coord.release(job);
             startGuard.leave();
             pick.disabled = false;
             dl.disabled = !!(dbInfo && dbInfo.state !== 'ready');
         }
     }
 
-    async function runDbDownload() {
+    async function runDbDownload(job) {
         clearNotices();
         if (typeof Otzaria === 'undefined') {
             showError('הורדת המסד זמינה רק בתוך אוצריא.');
@@ -303,7 +348,7 @@
         setBusy(true, `מוריד את המסד (גרסה ${info.version})...`);
         let result;
         try {
-            result = await downloadDb(url, dest, info.version);
+            result = await downloadDb(url, dest, info.version, job);
         } catch (e) {
             result = { ok: false, message: errorText(e) || 'שגיאה לא צפויה' };
         }
@@ -376,30 +421,48 @@
     }
     window.confirmFullDownload = confirmFullDownload;
 
-    // ─── תמונות עזרה: שלב שלא נמצא מציג מסגרת מקום, בלי כשל ───────────
+    // ─── תמונות עזרה: ה-src נקבע רק בכניסה לעזרה; שלב שלא נמצא מציג מסגרת מקום, בלי כשל ───────────
 
     function wireHelpImages() {
         document.querySelectorAll('.shot img').forEach(img => {
             const fig = img.closest('.shot');
-            const missing = () => fig.classList.add('missing');
-            img.addEventListener('error', missing);
+            img.addEventListener('error', () => fig.classList.add('missing'));
             img.addEventListener('load', () => fig.classList.remove('missing'));
-            if (img.complete && img.naturalWidth === 0) missing();
+        });
+    }
+
+    let helpImagesLoaded = false;
+    function loadHelpImages() {
+        if (helpImagesLoaded) return;
+        helpImagesLoaded = true;
+        document.querySelectorAll('.shot img[data-src]').forEach(img => {
+            img.decoding = 'async';
+            img.src = img.dataset.src;
         });
     }
 
     // ─── חיווט ───────────────────────────────────────────────────────
 
-    let inited = false;
-    async function init() {
-        if (inited) return;
-        inited = true;
-        const hint = await storageGet(KEY_FOLDER);
-        dbFolderHint = (typeof hint === 'string' && hint) ? hint : null;
-        const last = await storageGet(KEY_LAST_DOWNLOAD);
-        lastDownloadFolder = (typeof last === 'string' && last) ? last : null;
-        renderFolder();
-        loadDbInfo();
+    let initPromise = null;
+    let bootSeen = false;
+    /// אתחול יחיד (Promise משותף). לא ננעל לפני הצלחה: אם רץ לפני שה-SDK מוכן וכשל, אירוע plugin.boot מריץ שוב.
+    function init() {
+        if (initPromise) return initPromise;
+        initPromise = (async () => {
+            const hint = await storageGet(KEY_FOLDER);
+            dbFolderHint = (typeof hint === 'string' && hint) ? hint : null;
+            const last = await storageGet(KEY_LAST_DOWNLOAD);
+            lastDownloadFolder = (typeof last === 'string' && last) ? last : null;
+            renderFolder();
+            await loadDbInfo();
+        })().finally(() => { if (!dbInfo && !bootSeen) initPromise = null; });
+        return initPromise;
+    }
+
+    function onBoot() {
+        bootSeen = true;
+        if (!dbInfo) initPromise = null;
+        init();
     }
 
     function wire() {
@@ -416,7 +479,7 @@
         wireHelpImages();
         renderFolder();
 
-        if (window.Otzaria) Otzaria.on('plugin.boot', init);
+        if (window.Otzaria) Otzaria.on('plugin.boot', onBoot);
         setTimeout(() => {
             if (typeof Otzaria !== 'undefined') init();
             else { dbInfoError = 'התוסף פועל רק בתוך אוצריא'; renderInfo(); }
@@ -424,4 +487,5 @@
     }
 
     wire();
+    window.DbView = { loadDbInfo };   // לבדיקות ולקריאה חיצונית
 })();

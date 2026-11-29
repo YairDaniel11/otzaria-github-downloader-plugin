@@ -1,3 +1,6 @@
+// ביצועים (תוכנית הקלילות): אתחול TXT עצל (ensureTxtInitialized), מנהל פעולות יחיד (coordinator), מדיניות retry לפי סוג כשל
+// ושכבה אחת של ניסיונות (core.js), מצב התקנה לפי יעד (loadHashState), אינדקס לעץ (manifestIndex), חיפוש מאוחד, ו-removed_files.json
+// שנטען רק בהתקנה. הלוגיקה הטהורה בקובץ core.js ובבדיקות tests/core.test.js.
 // v3.3.2 — מסך ראשי חדש: הורדת המסד "מאגר ספרים לא רשמי" (dbview.js, dbmodule.js), דף עזרה, ו-TXT הפך לתצוגה
 // משנית (כפתור "הורדת ספרים כקבצי TXT"). קוד התצוגה הישנה בקובץ הזה לא השתנה, מלבד חלון ההמלצה ב"הורד הכל".
 // v3.3.1 — הקשחה: removals.js מסנן מ-removed_files.json כל נתיב שאינו נראה כנתיב ספר (עם .., נתיב מוחלט,
@@ -50,9 +53,10 @@ const REMOVED_URL      = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/
 const REMOVED_API_URL  = `https://api.github.com/repos/${GITHUB_REPO}/contents/removed_files.json?ref=main`;
 
 let expandedPaths  = new Set();
-let booted         = false;
 let currentManifest = [];
-let currentRemovals = [];   // נתיבים שהוסרו/הועברו במאגר (removed_files.json)
+let manifestIndex   = Core.buildIndex([]);   // parent->children, byPath, טווחי DFS: נבנה פעם אחת לכל טעינת מניפסט
+let searchRows      = [];   // { item, hay } — שדות חיפוש מנורמלים, נבנים עם האינדקס
+let currentRemovals = [];   // נתיבים שהוסרו/הועברו במאגר (removed_files.json); נטען עצלות, רק בהתקנה
 let removedThisRun  = 0;    // כמה קבצים ישנים נמחקו בפעולה הנוכחית (להודעת ההצלחה)
 let currentFiles    = [];   // קבצים בודדים (בלי zip) מתוך files_data.json — כרגע רק דורות.csv
 let filterNewOnly  = false;
@@ -74,9 +78,16 @@ function isLinksItem(item) {
 function booksOnly(manifest) {
     return manifest.filter(i => !isLinksItem(i));
 }
-let cachedHashes   = {};   // טעון פעם אחת ב-boot, מתעדכן ב-saveHash
+let allHashes      = {};   // מצב התקנה לפי יעד: { יעד-מנורמל: { מפתח-zip: hash } }
+let activeDest     = '';   // היעד שמצבו מוצג כרגע (התיקייה שנבחרה, או הרמז מההפעלה הקודמת)
+let cachedHashes   = {};   // המפה של activeDest (אותו אובייקט שב-allHashes)
 let dlDone = 0, dlTotal = 0;
-let cancelRequested = false;   // מסומן ע"י כפתור "עצור"; נבדק בין קבצים/ניסיונות (לא ניתן לבטל הורדת קובץ בודד תוך כדי, אין API לכך)
+
+// פעולה פעילה אחת בכל רגע, משותפת לכל ההורדות (TXT, קבוצות, קישורים, דורות, DB). ראו Core.createCoordinator.
+// הביטול הוא של הפעולה עצמה (job.cancelled), ולכן פעולה חדשה אינה מאפסת ביטול של קודמת.
+const coordinator = Core.createCoordinator();
+window.opCoordinator = coordinator;
+function isCancelled() { const j = coordinator.active; return !!(j && j.cancelled); }
 
 
 // ─── אייקונים — SVG paths מ-google/material-design-icons (GitHub) ──
@@ -140,6 +151,9 @@ function errorText(raw) {
 function describeFetchError(raw) {
     const text = errorText(raw);
     const suffix = text ? ` (גולמי: ${text.replace(/^Exception:\s*/, '').slice(0, 200)})` : '';
+    if (text.includes('error.too_large')) {
+        return `התשובה מגיטאב גדולה מהמצופה ולא נטענה.${suffix}`;
+    }
     if (text.includes('error.forbidden')) {
         return 'הכתובת אינה ברשימת ההיתר לגישת רשת של תוספים באוצריא. ' +
                `יש לאשר את ${GITHUB_REPO} ברשימת ההיתר.${suffix}`;
@@ -185,14 +199,10 @@ function parseBooksDataText(text) {
 /// `network.fetch` הוסר באוצריא 0.9.98 (מחזיר `error.unknown_method`) — התחליף
 /// הרשמי הוא `network.fetchStream`, שמחזיר AsyncIterable של chunks במקום תשובה
 /// אחת. העטיפה הזו צוברת אותם בחזרה לתשובה אחת כדי שהקוד סביבה יישאר כמו שהיה.
-async function fetchText(url, options) {
-    let meta = null, body = '';
-    for await (const chunk of Otzaria.call('network.fetchStream', { url, ...(options || {}) })) {
-        if (chunk.type === 'response') meta = chunk;
-        else if (chunk.type === 'data') body += chunk.body;
-    }
-    if (!meta) throw new Error('no response');
-    return { status: meta.status, ok: meta.ok, headers: meta.headers, body };
+///
+/// הצבירה תחומה ב-[maxBytes] (ברירת מחדל 8M תווים): גוף עצום או עמוד חסימה אינם נצברים בלי גבול, והקריאה נעצרת.
+async function fetchText(url, options, { maxBytes = 8 * 1024 * 1024 } = {}) {
+    return Core.readBounded(Otzaria.call('network.fetchStream', { url, ...(options || {}) }), maxBytes);
 }
 
 async function fetchBooksData() {
@@ -203,7 +213,7 @@ async function fetchBooksData() {
     }
 
     try {
-        const res = await fetchText(booksDataUrl());
+        const res = await fetchText(booksDataUrl(), undefined, { maxBytes: 4 * 1024 * 1024 });
         if (!res.ok) throw `גיטאב החזיר שגיאה ${res.status}.`;
         return parseBooksDataText(res.body);
     } catch (rawFail) {
@@ -216,7 +226,7 @@ async function fetchBooksData() {
         }
 
         try {
-            const res = await fetchText(CONTENTS_API_URL, { headers: { Accept: 'application/vnd.github.raw' } });
+            const res = await fetchText(CONTENTS_API_URL, { headers: { Accept: 'application/vnd.github.raw' } }, { maxBytes: 4 * 1024 * 1024 });
             if (!res.ok) throw `גיטאב החזיר שגיאה ${res.status}.`;
             return parseBooksDataText(res.body);
         } catch (apiFail) {
@@ -237,11 +247,11 @@ async function fetchFilesData() {
         return Array.isArray(data) ? data.filter(f => f && f.path && f.hash) : [];
     };
     try {
-        const res = await fetchText(`${FILES_DATA_URL}?t=${Date.now()}`);
+        const res = await fetchText(`${FILES_DATA_URL}?t=${Date.now()}`, undefined, { maxBytes: 1024 * 1024 });
         if (res.ok) return parse(res.body);
     } catch { /* ננסה גיבוי */ }
     try {
-        const res = await fetchText(FILES_API_URL, { headers: { Accept: 'application/vnd.github.raw' } });
+        const res = await fetchText(FILES_API_URL, { headers: { Accept: 'application/vnd.github.raw' } }, { maxBytes: 1024 * 1024 });
         if (res.ok) return parse(res.body);
     } catch { /* אין רשימה */ }
     return [];
@@ -249,27 +259,90 @@ async function fetchFilesData() {
 
 /// removed_files.json: הנתיבים שהוסרו או הועברו במאגר. כשל בטעינה אינו שגיאה: בלי הרשימה פשוט אין ניקוי
 /// של קבצים ישנים (התנהגות גרסאות קודמות).
+/// מחזירה null בכשל (כדי שלא יישמר בכשל כרשימה ריקה), [] כשאין מה למחוק.
 async function fetchRemovals() {
     if (typeof Otzaria === 'undefined' || typeof Removals === 'undefined') return [];
+    const cap = { maxBytes: 16 * 1024 * 1024 };
     try {
-        const res = await fetchText(`${REMOVED_URL}?t=${Date.now()}`);
+        const res = await fetchText(`${REMOVED_URL}?t=${Date.now()}`, undefined, cap);
         if (res.ok) return Removals.parseRemovals(res.body);
     } catch { /* ננסה גיבוי */ }
     try {
-        const res = await fetchText(REMOVED_API_URL, { headers: { Accept: 'application/vnd.github.raw' } });
+        const res = await fetchText(REMOVED_API_URL, { headers: { Accept: 'application/vnd.github.raw' } }, cap);
         if (res.ok) return Removals.parseRemovals(res.body);
     } catch { /* אין רשימה */ }
-    return [];
+    return null;
 }
 
-// ─── boot ──────────────────────────────────────────────────────────
+/// removed_files.json הוא רוב נפח המטא-דאטה (~1.9MB) ונחוץ רק בהתקנה, ולכן נטען רק אז, פעם אחת (בקשה משותפת).
+let removalsPromise = null;
+function getRemovals() {
+    if (!removalsPromise) {
+        removalsPromise = fetchRemovals().then(list => {
+            if (list === null) { removalsPromise = null; return currentRemovals; }   // כשל: לא נשמר, ננסה שוב בהתקנה הבאה
+            currentRemovals = list;
+            return list;
+        });
+    }
+    return removalsPromise;
+}
 
-async function boot(payload) {
-    if (booted) return;
-    booted = true;
+// ─── אתחול ─────────────────────────────────────────────────────────
+//
+// המסך הראשי הוא מסך ה-DB (dbview.js), ולכן הפלאגין לא טוען כלום מצד ה-TXT בעלייה: הנתונים, העץ, ההאזנות
+// והחיפוש נבנים רק בכניסה הראשונה לתצוגת TXT (ensureTxtInitialized). מצבים: idle | loading | ready | error;
+// קריאות במקביל חולקות Promise אחד, ו-error אינו נועל: הכניסה הבאה (או "נסה שוב") מנסה שוב.
 
-    const fetched = await fetchBooksData();
-    const local   = typeof BOOKS_DATA !== 'undefined' ? BOOKS_DATA : null;
+let txtState   = 'idle';
+let txtPromise = null;
+let txtWired   = false;
+
+let sdkBooted = false;
+const bootWaiters = [];
+/// ממתינה לאירוע plugin.boot (מוכנות ה-SDK), עד [ms]. תקרה כדי שלא לתקוע כשהאירוע כבר עבר לפני ההאזנה.
+function waitForSdk(ms = 1500) {
+    if (sdkBooted || !window.Otzaria) return Promise.resolve();
+    return new Promise(resolve => {
+        const t = setTimeout(resolve, ms);
+        bootWaiters.push(() => { clearTimeout(t); resolve(); });
+    });
+}
+
+function ensureTxtInitialized() {
+    if (txtState === 'ready') return Promise.resolve(true);
+    if (txtPromise) return txtPromise;
+    txtState = 'loading';
+    txtPromise = (async () => {
+        try {
+            const ok = await initTxt();
+            txtState = ok ? 'ready' : 'error';
+            return ok;
+        } catch (e) {
+            txtState = 'error';
+            hideLoading();
+            showError('שגיאה בטעינת רשימת הספרים: ' + errorText(e), { retry: true });
+            return false;
+        } finally {
+            txtPromise = null;
+        }
+    })();
+    return txtPromise;
+}
+window.ensureTxtInitialized = ensureTxtInitialized;
+
+function setManifest(data) {
+    currentManifest = data.map(item => ({ ...item, downloadUrl: LATEST_DL + item.zip }));
+    manifestIndex = Core.buildIndex(currentManifest);
+    searchRows = currentManifest.filter(i => !isLinksItem(i))
+        .map(item => ({ item, hay: (item.name + '\n' + item.path).toLowerCase() }));
+}
+
+async function initTxt() {
+    await waitForSdk();
+
+    const [fetchedRaw, files] = await Promise.all([fetchBooksData(), fetchFilesData()]);
+    const fetched = Core.sanitizeManifest(fetchedRaw);
+    const local   = typeof BOOKS_DATA !== 'undefined' ? Core.sanitizeManifest(BOOKS_DATA) : null;
     const fetchedHasHash = fetched && fetched.some(i => i.hash);
     const localHasHash   = local  && local.some(i => i.hash);
     const data = (fetchedHasHash ? fetched : (localHasHash ? local : fetched)) || local;
@@ -281,7 +354,7 @@ async function boot(payload) {
             (lastFetchError ? ' — ' + lastFetchError : ''),
             { retry: true },
         );
-        return;
+        return false;
     }
 
     if (!fetched) {
@@ -292,52 +365,52 @@ async function boot(payload) {
         );
     }
 
-    currentManifest = data.map(item => ({ ...item, downloadUrl: LATEST_DL + item.zip }));
-    currentFiles = await fetchFilesData();
-    currentRemovals = await fetchRemovals();
+    setManifest(data);
+    currentFiles = files;
 
-    cachedHashes = await getStoredHashes();
     await loadDestFolder();
+    await loadHashState();
     await loadIgnoreShas();
 
     hideLoading();
     renderFullLibraryBtn();
     renderSummary();
-    renderTree(currentManifest);
+    renderTree();
     renderLinksCard();
-    initSearch();
+    if (!txtWired) { txtWired = true; initSearch(); }
     await initFilterBtn();
+    return true;
 }
 
 if (window.Otzaria) {
-    Otzaria.on('plugin.boot',   boot);
-    Otzaria.on('plugin.boot',   p => applyTheme(p.theme));
+    Otzaria.on('plugin.boot', p => {
+        sdkBooted = true;
+        bootWaiters.splice(0).forEach(f => f());
+        applyTheme(p && p.theme);
+    });
     Otzaria.on('theme.changed', t => applyTheme(t));
 }
-setTimeout(() => boot({}), 500);
 
 // ─── עץ ────────────────────────────────────────────────────────────
 
-function buildTree(manifest, parentPath) {
-    return manifest
-        .filter(item => item.parent === parentPath)
-        .map(item => ({ ...item, children: buildTree(manifest, item.path) }));
-}
-
-function renderTree(manifest) {
-    const roots = buildTree(booksOnly(manifest), '');
+/// שורשי עץ הספרים (בלי קבצי הקישורים). הילדים נשלפים מהאינדקס רק כשהענף פתוח.
+function renderTree() {
+    const roots = manifestIndex.roots.filter(i => !isLinksItem(i));
     const container = document.getElementById('tree');
     container.innerHTML = '';
     if (!roots.length) {
         container.innerHTML = '<div class="empty">אין נתונים להצגה</div>';
         return;
     }
-    roots.forEach(node => container.appendChild(createNode(node, 0)));
+    const frag = document.createDocumentFragment();
+    roots.forEach(node => frag.appendChild(createNode(node, 0)));
+    container.appendChild(frag);
+    syncBusyUi();
 }
 
 function createNode(node, depth) {
-    const hasChildren = node.children && node.children.length > 0;
-    const isExpanded  = expandedPaths.has(node.path);
+    const kids = manifestIndex.childrenOf(node.path);
+    const hasChildren = kids.length > 0;
 
     const wrapper = document.createElement('div');
     wrapper.className = 'tree-node';
@@ -349,9 +422,29 @@ function createNode(node, depth) {
     // ▸ / ▾ / •
     const toggle = document.createElement('span');
     toggle.className = 'toggle';
+    let sub = null;
+    const buildChildren = () => {
+        const box = document.createElement('div');
+        box.className = 'tree-children';
+        kids.forEach(child => box.appendChild(createNode(child, depth + 1)));
+        return box;
+    };
+    // פתיחה/סגירה מעדכנות רק את הענף הזה, בלי לצייר מחדש את כל העץ.
+    const toggleNode = () => {
+        if (expandedPaths.has(node.path)) {
+            expandedPaths.delete(node.path);
+            if (sub) { sub.remove(); sub = null; }
+        } else {
+            expandedPaths.add(node.path);
+            sub = buildChildren();
+            wrapper.appendChild(sub);
+        }
+        toggle.textContent = expandedPaths.has(node.path) ? '▾' : '▸';
+        syncBusyUi();
+    };
     if (hasChildren) {
-        toggle.textContent = isExpanded ? '▾' : '▸';
-        toggle.addEventListener('click', () => toggleNode(node.path));
+        toggle.textContent = expandedPaths.has(node.path) ? '▾' : '▸';
+        toggle.addEventListener('click', toggleNode);
     } else {
         toggle.textContent = '•';
         toggle.style.opacity = '0.25';
@@ -374,7 +467,7 @@ function createNode(node, depth) {
     const name = document.createElement('span');
     name.className = 'node-name' + (hasChildren ? ' folder' : '');
     name.textContent = node.name;
-    if (hasChildren) name.addEventListener('click', () => toggleNode(node.path));
+    if (hasChildren) name.addEventListener('click', toggleNode);
     row.appendChild(name);
 
     // גודל
@@ -394,19 +487,12 @@ function createNode(node, depth) {
 
     wrapper.appendChild(row);
 
-    if (hasChildren && isExpanded) {
-        const sub = document.createElement('div');
-        sub.className = 'tree-children';
-        node.children.forEach(child => sub.appendChild(createNode(child, depth + 1)));
+    if (hasChildren && expandedPaths.has(node.path)) {
+        sub = buildChildren();
         wrapper.appendChild(sub);
     }
 
     return wrapper;
-}
-
-function toggleNode(path) {
-    expandedPaths.has(path) ? expandedPaths.delete(path) : expandedPaths.add(path);
-    renderTree(currentManifest);
 }
 
 // ─── storage ───────────────────────────────────────────────────────
@@ -467,34 +553,50 @@ function migrateHashPaths(hashes) {
     return { hashes: out, changed };
 }
 
-async function getStoredHashes() {
-    try {
-        let stored;
-        if (typeof Otzaria !== 'undefined') {
-            const res = await Otzaria.call('storage.get', { key: 'downloaded_hashes' });
-            stored = res?.data || {};
-        } else {
-            stored = JSON.parse(localStorage.getItem('downloaded_hashes') || '{}');
-        }
+const KEY_HASHES_V2 = 'downloaded_hashes_v2';   // מצב התקנה לפי יעד
+const KEY_HASHES_LEGACY = 'downloaded_hashes';   // מצב גלובלי ישן: נקרא למיגרציה בלבד, ואינו נמחק
+
+async function storeGet(key) {
+    if (typeof Otzaria !== 'undefined') return (await Otzaria.call('storage.get', { key }))?.data;
+    return JSON.parse(localStorage.getItem(key) || 'null');
+}
+
+/// מצב ההתקנה לפי יעד (תיקייה מורשית מנורמלת). מצב ישן (גלובלי) מועבר פעם אחת ליעד האחרון הידוע בלבד:
+/// אין להניח שמה שהורד לתיקייה A קיים גם ב-B. נשמר פעם אחת, ונקרא מחדש רק בטעינה.
+async function loadHashState() {
+    let v2 = null, legacy = null;
+    try { v2 = await storeGet(KEY_HASHES_V2); } catch { /* אין מצב שמור */ }
+    try { legacy = await storeGet(KEY_HASHES_LEGACY); } catch { /* אין מצב ישן */ }
+    if (!v2 || typeof v2 !== 'object' || Array.isArray(v2)) v2 = null;
+    const state = Core.migrateLegacyHashes(v2, legacy, lastFolderHint);
+    let changed = v2 === null;
+    for (const dest of Object.keys(state)) {
         // שתי מיגרציות: שינויי שם תיקייה (ישן), ומעבר ממפתח-נתיב למפתח-zip.
-        const { hashes, changed } = migrateHashPaths(stored);
-        const upgraded = migrateToStableKeys(hashes);
-        if (upgraded.changed || changed) {
-            await persistHashes(upgraded.hashes);
-        }
-        return upgraded.hashes;
-    } catch { return {}; }
+        const m1 = migrateHashPaths(state[dest] || {});
+        const m2 = migrateToStableKeys(m1.hashes);
+        state[dest] = m2.hashes;
+        if (m1.changed || m2.changed) changed = true;
+    }
+    allHashes = state;
+    useDest(lastFolderHint);
+    if (changed) { try { await persistAll(); } catch { /* ננסה בשמירה הבאה */ } }
+}
+
+/// מעבירה את המצב המוצג ליעד [folder] (יעד חדש = מצב ריק, בלי להניח שמשהו כבר הורד אליו).
+function useDest(folder) {
+    activeDest = Core.normalizeFolder(folder);
+    if (activeDest) cachedHashes = allHashes[activeDest] || (allHashes[activeDest] = {});
+    else cachedHashes = {};
 }
 
 /// ממיר רשומות שנשמרו לפי `path` לרשומות לפי [statusKey] (שם ה-zip).
 /// רשומה שאין לה פריט מתאים במאגר נשמרת כמות שהיא — אולי המאגר עוד ייטען.
 function migrateToStableKeys(hashes) {
     if (!currentManifest.length) return { hashes, changed: false };
-    const byPath = new Map(currentManifest.map(i => [i.path, i]));
     let changed = false;
     const out = {};
     for (const [key, hash] of Object.entries(hashes)) {
-        const item = byPath.get(key);
+        const item = manifestIndex.byPath.get(key);
         const target = item ? statusKey(item) : key;
         if (target !== key) changed = true;
         out[target] = hash;
@@ -502,11 +604,19 @@ function migrateToStableKeys(hashes) {
     return { hashes: out, changed };
 }
 
-async function persistHashes(hashes) {
+/// כמו persistAll, אך כשל אינו מפיל את ההתקנה (התוכן כבר בדיסק): מוצגת אזהרה, והסטטוס עלול להיראות ישן באתחול הבא.
+async function persistAllSafe() {
+    try { await persistAll(); }
+    catch (e) { showError('התוכן הותקן, אך שמירת מצב ההתקנה נכשלה (' + errorText(e) + '). ייתכן שיוצג כדורש עדכון.'); }
+}
+
+/// שומרת את כל המצב. נקראת בנקודות סיום בטוחות (אחרי התקנת ארכיון), לא בכל שינוי בזיכרון.
+async function persistAll() {
     if (typeof Otzaria !== 'undefined') {
-        await Otzaria.call('storage.set', { key: 'downloaded_hashes', value: hashes });
+        const res = await Otzaria.call('storage.set', { key: KEY_HASHES_V2, value: allHashes });
+        if (res && res.success === false) throw new Error(errorText(res.error) || 'שמירת מצב ההתקנה נכשלה');
     } else {
-        localStorage.setItem('downloaded_hashes', JSON.stringify(hashes));
+        localStorage.setItem(KEY_HASHES_V2, JSON.stringify(allHashes));
     }
 }
 
@@ -520,12 +630,18 @@ function statusKey(item) {
 /// כל הפריטים שבתוך [item] (כולל הוא עצמו) שיש להם zip ו-hash.
 /// בזכות זה אפשר לדעת *מה* השתנה בתוך אוסף ולא רק *ש*הוא השתנה.
 function subtreeOf(item, { respectIgnore = false } = {}) {
-    const prefix = item.path + '/';
-    return currentManifest.filter(
-        i => i.hash && i.zip
-            && (i.path === item.path || i.path.startsWith(prefix))
-            && !(respectIgnore && isIgnored(i)),
+    return manifestIndex.subtree(item.path).filter(
+        i => i.hash && i.zip && !(respectIgnore && isIgnored(i)),
     );
+}
+
+/// מתוך [changed] רק הפריטים שאין להם אב ברשימה (הורדת האב כוללת ממילא את הבן). הליכה על יחסי parent, לא על כל זוג.
+function outermostOf(changed) {
+    const set = new Set(changed.map(n => n.path));
+    return changed.filter(n => {
+        for (let p = n.parent; p; p = manifestIndex.byPath.get(p)?.parent) if (set.has(p)) return false;
+        return true;
+    });
 }
 
 /// האם [item] הוא "שס וגשל" (או בתוכו) והמשתמש ביקש להתעלם ממנו.
@@ -558,10 +674,7 @@ function itemStatus(item) {
 function updateTargets(item) {
     if (!hasIgnoredInside(item)) return [item];
     const { added, updated } = changesInside(item);
-    const changed = [...added, ...updated];
-    return changed.filter(
-        n => !changed.some(o => o.path !== n.path && n.path.startsWith(o.path + '/')),
-    );
+    return outermostOf([...added, ...updated]);
 }
 
 /// שומר את ה-hash של [item] ושל כל מה שתחתיו. אוסף מורד כיחידה אחת, ולכן
@@ -569,7 +682,7 @@ function updateTargets(item) {
 /// בהמשך אילו ספרים בתוך האוסף השתנו.
 async function saveHash(pathOrItem, hash) {
     const item = typeof pathOrItem === 'string'
-        ? currentManifest.find(i => i.path === pathOrItem)
+        ? manifestIndex.byPath.get(pathOrItem)
         : pathOrItem;
     if (!item || !hash) return;
 
@@ -577,12 +690,7 @@ async function saveHash(pathOrItem, hash) {
         cachedHashes[statusKey(node)] = node.hash;
     }
     cachedHashes[statusKey(item)] = hash;
-
-    if (typeof Otzaria !== 'undefined') {
-        await Otzaria.call('storage.set', { key: 'downloaded_hashes', value: cachedHashes });
-    } else {
-        localStorage.setItem('downloaded_hashes', JSON.stringify(cachedHashes));
-    }
+    await persistAllSafe();
 }
 
 /// ה-hash השמור של [item], אם ירד. תומך גם ברשומות ישנות שנשמרו לפי path.
@@ -593,22 +701,28 @@ function storedHashFor(item) {
 // ─── מחיקת קבצים ישנים (removed_files.json) ───────────────────────
 
 /// מפה { נתיב-אוסף: זמן } של מה שכבר הוחל. נשמרת לפי תיקיית היעד, כי מי שמחליף תיקייה צריך ניקוי מחדש.
+let removedAppliedCache = null;   // נטען פעם אחת בהפעלה, ומתעדכן בזיכרון
 async function getRemovedApplied(destFolder) {
+    if (removedAppliedCache) return removedAppliedCache;
     try {
         const res = await Otzaria.call('storage.get', { key: 'removed_applied' });
         const all = res?.data || {};
-        return all && typeof all === 'object' ? all : {};
+        removedAppliedCache = all && typeof all === 'object' ? all : {};
     } catch { return {}; }
+    return removedAppliedCache;
 }
 
 async function setRemovedApplied(all) {
+    removedAppliedCache = all;
     try { await Otzaria.call('storage.set', { key: 'removed_applied', value: all }); } catch { /* לא קריטי */ }
 }
 
 /// אחרי חילוץ מוצלח של [node]: מוחק מתיקיית המשתמש את הנתיבים הישנים שהאוסף הזה החליף.
 /// [hadHash] = האוסף כבר ירד בעבר (ולכן יש בדיסק מה לנקות). בהורדה ראשונה רק מסמנים שהכל הוחל.
 async function cleanupRemovedFiles(node, destFolder, hadHash) {
-    if (!currentRemovals.length || typeof Removals === 'undefined' || typeof Otzaria === 'undefined') return;
+    if (typeof Removals === 'undefined' || typeof Otzaria === 'undefined') return;
+    await getRemovals();   // נטען עצלות, בהתקנה הראשונה בלבד
+    if (!currentRemovals.length) return;
     const all = await getRemovedApplied();
     const key = destFolder + '|' + node.path;
     if (!hadHash) {
@@ -653,7 +767,7 @@ function fileStatus(entry) {
 async function saveFileHash(entry) {
     if (!entry || !entry.hash) return;
     cachedHashes[statusKey(entry)] = entry.hash;
-    await persistHashes(cachedHashes);
+    await persistAllSafe();
 }
 
 /// מה השתנה בתוך [item]: פריטים חדשים ופריטים שעודכנו מאז ההורדה האחרונה.
@@ -719,13 +833,11 @@ function renderSummary() {
 }
 
 async function resetHashes() {
-    if (!confirm('לאפס את סטטוס ההורדות? "הורד הכל" יוריד הכל מחדש.')) return;
-    cachedHashes = {};
-    if (typeof Otzaria !== 'undefined') {
-        await Otzaria.call('storage.set', { key: 'downloaded_hashes', value: {} });
-    } else {
-        localStorage.removeItem('downloaded_hashes');
-    }
+    if (coordinator.busy) { showError('אי אפשר לאפס את הסטטוס בזמן פעולה. המתן לסיומה.'); return; }
+    if (!confirm('לאפס את סטטוס ההורדות של היעד הנוכחי? "הורד הכל" יוריד הכל מחדש.')) return;
+    if (activeDest) delete allHashes[activeDest];
+    useDest(activeDest);
+    try { await persistAll(); } catch (e) { showError('שמירת האיפוס נכשלה: ' + errorText(e)); }
     refreshTree();
 }
 
@@ -733,9 +845,10 @@ function refreshTree() {
     const q = document.getElementById('search-input')?.value?.trim();
     if (filterNewOnly) renderNewUpdatedList();
     else if (q) renderSearchResults(q);
-    else renderTree(currentManifest);
+    else renderTree();
     renderSummary();
     renderLinksCard();
+    syncBusyUi();
 }
 
 // ─── פילטר חדש/עדכון ───────────────────────────────────────────────
@@ -763,7 +876,7 @@ async function toggleNewFilter() {
         btn.style.borderColor = 'var(--outline)';
         lbl.textContent = 'הצג חדשים ועדכונים';
         const q = document.getElementById('search-input')?.value?.trim();
-        if (q) renderSearchResults(q); else renderTree(currentManifest);
+        if (q) renderSearchResults(q); else renderTree();
     }
 }
 
@@ -836,6 +949,7 @@ function renderNewUpdatedList() {
 
         container.appendChild(wrapper);
     });
+    syncBusyUi();
 }
 
 /// שורת פירוט מתקפלת: כמה פריטים נוספו/עודכנו בתוך [item], ואילו.
@@ -856,6 +970,7 @@ function buildChangeDetail(item) {
     summary.textContent = `בתוך האוסף: ${parts.join(' · ')}`;
     summary.style.cssText = 'cursor:pointer;text-decoration:underline dotted;';
 
+    // שורות הפירוט נוצרות רק בפתיחה הראשונה; פירוט סגור אינו מחזיק צמתי DOM.
     const list = document.createElement('div');
     list.style.cssText = 'display:none;padding-top:4px;';
     const addedSet = new Set(added.map(n => n.path));
@@ -863,9 +978,7 @@ function buildChangeDetail(item) {
     // רק תת-הפריטים המינימליים: אם תיקייה וגם תיקיית-האב שלה השתנו, הורדת
     // האב כוללת ממילא את הבן, והצגת שניהם הייתה גורמת להורדה כפולה.
     const changed  = [...added, ...updated];
-    const outermost = changed.filter(
-        n => !changed.some(o => o.path !== n.path && n.path.startsWith(o.path + '/')),
-    );
+    const outermost = outermostOf(changed);
 
     // "הורד רק את השינויים" — הנקודה כולה: אוסף שורש נארז כזיפ אחד ענק, אבל
     // לכל תת-תיקייה יש זיפ משלה. הורדת התת-תיקיות שהשתנו מביאה בדיוק את אותם
@@ -876,33 +989,38 @@ function buildChangeDetail(item) {
     onlyChanged.style.cssText = 'margin:6px 8px 2px;';
     onlyChanged.onclick = () => startDownloadSubset(outermost, item, onlyChanged);
 
-    for (const node of changed) {
-        const line = document.createElement('div');
-        line.style.cssText =
-            'display:flex;align-items:center;gap:8px;padding-right:8px;padding-block:2px;';
+    const fillList = () => {
+        for (const node of changed) {
+            const line = document.createElement('div');
+            line.style.cssText =
+                'display:flex;align-items:center;gap:8px;padding-right:8px;padding-block:2px;';
 
-        const nm = document.createElement('span');
-        nm.textContent = `• ${node.name} (${addedSet.has(node.path) ? 'חדש' : 'עודכן'})`;
-        nm.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;';
-        line.appendChild(nm);
+            const nm = document.createElement('span');
+            nm.textContent = `• ${node.name} (${addedSet.has(node.path) ? 'חדש' : 'עודכן'})`;
+            nm.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;';
+            line.appendChild(nm);
 
-        if (node.size) {
-            const sz = document.createElement('span');
-            sz.className = 'node-size';
-            sz.textContent = node.size;
-            line.appendChild(sz);
+            if (node.size) {
+                const sz = document.createElement('span');
+                sz.className = 'node-size';
+                sz.textContent = node.size;
+                line.appendChild(sz);
+            }
+
+            const btn = document.createElement('button');
+            btn.className = 'dl-btn';
+            btn.textContent = 'הורד';
+            btn.onclick = () => startDownload(node, btn);
+            line.appendChild(btn);
+
+            list.appendChild(line);
         }
+        syncBusyUi();
+    };
 
-        const btn = document.createElement('button');
-        btn.className = 'dl-btn';
-        btn.textContent = 'הורד';
-        btn.onclick = () => startDownload(node, btn);
-        line.appendChild(btn);
-
-        list.appendChild(line);
-    }
-
+    let filled = false;
     summary.addEventListener('click', () => {
+        if (!filled) { filled = true; fillList(); }
         list.style.display = list.style.display === 'none' ? 'block' : 'none';
     });
 
@@ -913,7 +1031,11 @@ function buildChangeDetail(item) {
 }
 
 /// מוריד קבוצת תת-פריטים שהשתנו בתוך [parent], במקום את האוסף כולו.
-async function startDownloadSubset(nodes, parent, btn) {
+function startDownloadSubset(nodes, parent, btn) {
+    return withOperation('subset', () => runDownloadSubset(nodes, parent, btn));
+}
+
+async function runDownloadSubset(nodes, parent, btn) {
     if (typeof Otzaria === 'undefined') {
         showError('התוסף פועל רק בתוך אוצריא.');
         return;
@@ -928,14 +1050,13 @@ async function startDownloadSubset(nodes, parent, btn) {
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = nodes.length;
-    cancelRequested = false;
-
+    
     let succeeded = 0;
     const failed = [];
     let cancelled = false;
 
     for (let i = 0; i < nodes.length; i++) {
-        if (cancelRequested) { cancelled = true; break; }
+        if (isCancelled()) { cancelled = true; break; }
         const node = nodes[i];
         showProgress(`מעדכן ${i + 1}/${nodes.length}: ${node.name}`,
                      Math.round(i / nodes.length * 100));
@@ -975,7 +1096,7 @@ async function startDownloadSubset(nodes, parent, btn) {
 async function reconcileAncestors(node) {
     let path = node.parent;
     while (path) {
-        const anc = currentManifest.find(i => i.path === path);
+        const anc = manifestIndex.byPath.get(path);
         if (!anc) break;
         // ה-hash של אב שמכיל תיקייה מתעלמת כולל אותה — לא רושמים אותו.
         if (hasIgnoredInside(anc)) break;
@@ -984,7 +1105,7 @@ async function reconcileAncestors(node) {
         if (anc.hash) cachedHashes[statusKey(anc)] = anc.hash;
         path = anc.parent;
     }
-    await persistHashes(cachedHashes);
+    await persistAllSafe();
 }
 
 // ─── קובייה: קבצי קישורים וסדר הדורות ─────────────────────────────
@@ -995,7 +1116,7 @@ function renderLinksCard() {
     const host = document.getElementById('links-card');
     if (!host) return;
 
-    const root = currentManifest.find(i => i.path === LINKS_PATH);
+    const root = manifestIndex.byPath.get(LINKS_PATH);
     if (!root) { host.style.display = 'none'; return; }   // רשימה ישנה בלי התיקייה
 
     // מצב הבועה נשמר בין רענונים, כדי שלא תיסגר באמצע קריאה.
@@ -1012,7 +1133,7 @@ function renderLinksCard() {
     title.textContent = 'קישורים וסדר הדורות';
     head.appendChild(title);
 
-    const kids = currentManifest.filter(i => i.parent === LINKS_PATH);
+    const kids = manifestIndex.childrenOf(LINKS_PATH);
     const pending = linksUpdateTargets(root, kids);
     if (pending.length) {
         const badge = document.createElement('span');
@@ -1068,6 +1189,7 @@ function renderLinksCard() {
     rows.appendChild(makeDorotRow(root));
     kids.forEach(k => rows.appendChild(makeLinksRow(k, k.name, false)));
     host.appendChild(rows);
+    syncBusyUi();
 }
 
 /// מה צריך להוריד כדי לעדכן את הקובייה. אם "הכל" התעדכן — מורידים אותו (הוא
@@ -1080,7 +1202,11 @@ function linksUpdateTargets(root, kids) {
     return targets;
 }
 
-async function startUpdateLinks(targets, btn) {
+function startUpdateLinks(targets, btn) {
+    return withOperation('links', () => runUpdateLinks(targets, btn));
+}
+
+async function runUpdateLinks(targets, btn) {
     if (typeof Otzaria === 'undefined') {
         showError('התוסף פועל רק בתוך אוצריא.');
         return;
@@ -1092,12 +1218,11 @@ async function startUpdateLinks(targets, btn) {
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = targets.length;
-    cancelRequested = false;
-
+    
     let succeeded = 0, cancelled = false;
     const failed = [];
     for (let i = 0; i < targets.length; i++) {
-        if (cancelRequested) { cancelled = true; break; }
+        if (isCancelled()) { cancelled = true; break; }
         showProgress(`מעדכן ${i + 1}/${targets.length}: ${targets[i].name}`,
                      Math.round(i / targets.length * 100));
         const t = targets[i];
@@ -1196,12 +1321,12 @@ function makeDorotRow(root) {
 /// מוריד את דורות.csv ישירות מהענף הראשי (הוא יושב בתוך תיקיית האוסף במאגר ואין לו
 /// zip), ורושם את ה-hash שלו. מחזיר בפורמט של downloadItemRecursive.
 async function downloadDorotFile(entry, destFolder) {
-    if (cancelRequested) return { succeeded: 0, failed: [], cancelled: true };
+    if (isCancelled()) return { succeeded: 0, failed: [], cancelled: true };
     // cache-buster: ה-CDN של raw מחזיק תשובה עד 5 דקות, וה-hash שנרשם הוא של הגרסה החדשה
     const url = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/` +
                 encodeURI(`ספרים/${LINKS_PATH}/${DOROT_FILE}`) + `?t=${Date.now()}`;
     setActivity(true);
-    const res = await downloadWithRetry(url, `${destFolder}/${LINKS_PATH}/${DOROT_FILE}`);
+    const res = await currentEngine().downloadFile(url, `${destFolder}/${LINKS_PATH}/${DOROT_FILE}`);
     setActivity(false);
     if (res.success) {
         await saveFileHash(entry);
@@ -1211,7 +1336,11 @@ async function downloadDorotFile(entry, destFolder) {
     return { succeeded: 0, failed: [{ name: 'סדר הדורות', msg: res.message, url }] };
 }
 
-async function startDownloadDorot(btn) {
+function startDownloadDorot(btn) {
+    return withOperation('dorot', () => runDownloadDorot(btn));
+}
+
+async function runDownloadDorot(btn) {
     if (typeof Otzaria === 'undefined') {
         showError('התוסף פועל רק בתוך אוצריא.');
         return;
@@ -1224,8 +1353,7 @@ async function startDownloadDorot(btn) {
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = 0;
-    cancelRequested = false;
-    showProgress('סדר הדורות', 0);
+        showProgress('סדר הדורות', 0);
     try {
         const r = await downloadDorotFile(entry, destFolder);
         if (r.succeeded) {
@@ -1253,40 +1381,49 @@ async function startDownloadDorot(btn) {
 
 // ─── חיפוש ─────────────────────────────────────────────────────────
 
+let searchTimer = null;
+
 function initSearch() {
     const input = document.getElementById('search-input');
     const clear = document.getElementById('search-clear');
     if (!input) return;
 
+    // הקלדות סמוכות מאוחדות; רק השאילתה האחרונה מוצגת.
     input.addEventListener('input', () => {
         const q = input.value.trim();
         clear.style.display = q ? 'block' : 'none';
-        if (q) renderSearchResults(q);
-        else renderTree(currentManifest);
+        clearTimeout(searchTimer);
+        if (!q) { renderTree(); return; }
+        searchTimer = setTimeout(() => {
+            if (input.value.trim() === q) renderSearchResults(q);
+        }, 120);
     });
 
     clear.addEventListener('click', () => {
+        clearTimeout(searchTimer);
         input.value = '';
         clear.style.display = 'none';
-        renderTree(currentManifest);
+        renderTree();
         input.focus();
     });
 }
 
 function renderSearchResults(query) {
     const q = query.trim().toLowerCase();
-    const matches = booksOnly(currentManifest).filter(item =>
-        item.name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q)
-    );
+    const matches = searchRows.filter(r => r.hay.includes(q)).map(r => r.item);
 
     const container = document.getElementById('tree');
     container.innerHTML = '';
 
     if (!matches.length) {
-        container.innerHTML = '<div class="empty">לא נמצאו תוצאות עבור "' + query + '"</div>';
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'לא נמצאו תוצאות עבור "' + query + '"';
+        container.appendChild(empty);
         return;
     }
 
+    const frag = document.createDocumentFragment();
     matches.forEach(item => {
         const row = document.createElement('div');
         row.className = 'tree-row';
@@ -1320,8 +1457,10 @@ function renderSearchResults(query) {
         const wrapper = document.createElement('div');
         wrapper.className = 'tree-node';
         wrapper.appendChild(row);
-        container.appendChild(wrapper);
+        frag.appendChild(wrapper);
     });
+    container.appendChild(frag);
+    syncBusyUi();
 }
 
 // ─── תיקיית ההורדה ────────────────────────────────────────────────
@@ -1387,6 +1526,9 @@ async function resolveDestFolder(title, { force = false } = {}) {
     if (!folderRes?.success || !folderRes?.data?.path) return null;
 
     await persistDestFolder(folderRes.data.path);
+    // מצב ההתקנה שייך ליעד: מעבר A->B ריקה אינו מדלג על ספרים, וחזרה ל-A משתמשת במצב שלה.
+    useDest(folderRes.data.path);
+    refreshTree();
     await migrateRenamedFoldersOnDisk(folderRes.data.path);
     return folderRes.data.path;
 }
@@ -1420,15 +1562,19 @@ function renderFolderBar() {
         'background:none;border:1px solid var(--outline);border-radius:20px;' +
         'padding:3px 12px;color:var(--primary);font-weight:600;cursor:pointer;' +
         'font-family:inherit;font-size:0.8rem;flex-shrink:0;';
-    change.onclick = () => resolveDestFolder('בחר תיקייה להורדת ספרים', { force: true });
+    change.onclick = () => {
+        if (coordinator.busy) { showError('אי אפשר להחליף תיקייה בזמן פעולה. המתן לסיומה או עצור אותה.'); return; }
+        resolveDestFolder('בחר תיקייה להורדת ספרים', { force: true });
+    };
     bar.appendChild(change);
 }
 
 // ─── הורדה ─────────────────────────────────────────────────────────
 
 function requestCancel() {
-    if (cancelRequested) return;
-    cancelRequested = true;
+    const job = coordinator.active;
+    if (!job || job.cancelled) return;
+    job.cancel();   // קוטע גם המתנה בין ניסיונות ומונע תזמון עבודות חדשות
     const stopBtn = document.querySelector('.progress-stop-btn');
     if (stopBtn) stopBtn.disabled = true;
     updateProgress(null, 'עוצר לאחר סיום הפריט הנוכחי...');
@@ -1441,136 +1587,70 @@ function setActivity(active) {
     if (fill) fill.classList.toggle('active', active);
 }
 
-async function downloadWithRetry(url, destPath, attempts = 3) {
-    for (let i = 1; i <= attempts; i++) {
-        if (cancelRequested) return { success: false, cancelled: true };
-        try {
-            const res = await Otzaria.call('network.download', { url, destPath });
-            if (res?.success) return { success: true };
-            const code = res?.error?.code || '';
-            const msg  = res?.error?.message || 'נכשל';
-            if (code === 'error.timeout' || msg.toLowerCase().includes('timed out')) {
-                return { success: false, timeout: true, message: 'timeout' };
-            }
-            if (cancelRequested) return { success: false, cancelled: true };
-            if (i < attempts) await new Promise(r => setTimeout(r, 3000 * i));
-            else return { success: false, timeout: false, message: msg };
-        } catch (e) {
-            if (i === attempts) return { success: false, timeout: false, message: e.message };
-            if (cancelRequested) return { success: false, cancelled: true };
-            await new Promise(r => setTimeout(r, 3000 * i));
-        }
+/// נועלת פעולה (סינכרונית, לפני ה-await הראשון). null = פעולה אחרת פעילה.
+function beginOperation(label) {
+    const job = coordinator.tryAcquire(label);
+    if (!job) {
+        showError('פעולה אחרת מתבצעת כרגע (הורדה או עדכון). המתן לסיומה או עצור אותה.');
+        return null;
     }
+    syncBusyUi();
+    return job;
 }
 
-async function extractWithRetry(zipPath, destFolder, attempts = 3) {
-    for (let i = 1; i <= attempts; i++) {
-        if (cancelRequested) return { success: false, cancelled: true };
-        try {
-            const res = await Otzaria.call('fs.extractZip', { zipPath, destFolder });
-            if (res?.success) return { success: true };
-            const code = res?.error?.code || '';
-            const msg  = res?.error?.message || 'נכשל';
-            if (code === 'error.timeout' || msg.toLowerCase().includes('timed out')) {
-                return { success: false, message: 'חילוץ ארך יותר מ-10 דקות' };
-            }
-            if (cancelRequested) return { success: false, cancelled: true };
-            if (i < attempts) await new Promise(r => setTimeout(r, 2000 * i));
-            else return { success: false, message: msg };
-        } catch (e) {
-            if (i === attempts) return { success: false, message: e.message };
-            if (cancelRequested) return { success: false, cancelled: true };
-            await new Promise(r => setTimeout(r, 2000 * i));
-        }
-    }
+function endOperation(job) {
+    coordinator.release(job);
+    syncBusyUi();
 }
 
-// מוריד פריט אחד ישירות — מחזיר { ok, timeout, cancelled, msg }
-async function downloadOneItem(node, destFolder) {
-    if (cancelRequested) return { ok: false, cancelled: true };
-
-    const zipPath     = destFolder + '/' + node.zip;
-    const extractPath = destFolder + '/' + node.path;
-    const counter     = dlTotal > 0 ? ` [${dlDone + 1}/${dlTotal}]` : '';
-
-    const hadHash = !!storedHashFor(node);   // האוסף כבר ירד בעבר: יש מה לנקות אחרי העדכון
-    updateProgress(null, `${counter} מוריד: ${node.name}...`);
-    setActivity(true);
-    const dlRes = await downloadWithRetry(node.downloadUrl, zipPath);
-    if (!dlRes.success) {
-        setActivity(false);
-        return { ok: false, timeout: !!dlRes.timeout, cancelled: !!dlRes.cancelled, msg: dlRes.message };
-    }
-
-    updateProgress(null, `${counter} מחלץ: ${node.name}...`);
-    const extRes = await extractWithRetry(zipPath, extractPath);
-    setActivity(false);
-    await Otzaria.call('fs.deleteFile', { path: zipPath }).catch(() => {});
-    if (!extRes.success) {
-        return { ok: false, timeout: false, cancelled: !!extRes.cancelled, msg: extRes.cancelled ? undefined : 'חילוץ נכשל — ' + extRes.message };
-    }
-
-    await cleanupRemovedFiles(node, destFolder, hadHash).catch(() => {});
-    dlDone++;
-    await saveHash(node.path, node.hash);
-    // ה-zip של "הכל" כולל גם את דורות.csv, ולכן הוא עצמו מעודכן עכשיו
-    if (node.path === LINKS_PATH) await saveFileHash(dorotEntry());
-    return { ok: true };
+/// מריצה [fn] תחת המנעול המשותף; משחררת תמיד (גם בכשל).
+async function withOperation(label, fn) {
+    const job = beginOperation(label);
+    if (!job) return;
+    try { return await fn(job); }
+    finally { endOperation(job); }
 }
 
-// מוריד פריט רקורסיבית.
-// על כל כשל — אם יש ילדים, מוריד כל ילד בנפרד (לא רק על timeout).
-// עלה בלי ילדים — מנסה פעם נוספת לפני ויתור.
-// מחזיר { succeeded, failed: [{name, msg, url}], cancelled }
-async function downloadItemRecursive(node, destFolder) {
-    if (cancelRequested) return { succeeded: 0, failed: [], cancelled: true };
+/// כפתורי ההורדה מנוטרלים בזמן פעולה (גם כפתורים שנוצרו מחדש בעקבות רינדור).
+function syncBusyUi() {
+    const busy = coordinator.busy;
+    document.querySelectorAll('#view-txt .dl-btn, #full-library-btn, #update-changes-btn')
+        .forEach(b => { b.disabled = busy; });
+}
 
-    // אב של תיקייה מתעלמת: ה-zip שלו כולל אותה, אז מורידים את הילדים בנפרד
-    // (בלי המתעלמת) ולא רושמים hash לאב.
-    if (hasIgnoredInside(node)) {
-        let succeeded = 0;
-        const failed  = [];
-        for (const child of currentManifest.filter(c => c.parent === node.path && !isIgnored(c))) {
-            const r = await downloadItemRecursive(child, destFolder);
-            succeeded += r.succeeded;
-            failed.push(...r.failed);
-            if (r.cancelled) return { succeeded, failed, cancelled: true };
-        }
-        return { succeeded, failed };
-    }
+/// מנוע הורדה/חילוץ של הפעולה הפעילה: מדיניות retry לפי סוג כשל, ארכיון אחד לכל הניסיונות, ו-fallback לילדים רק כשמוצדק.
+function currentEngine() {
+    const job = coordinator.active;
+    return Core.createEngine({
+        job,
+        call: (m, p) => Otzaria.call(m, p),
+        children: n => manifestIndex.childrenOf(n.path),
+        hasIgnoredInside, isIgnored,
+        hadHash: n => !!storedHashFor(n),   // האוסף כבר ירד בעבר: יש מה לנקות אחרי העדכון
+        counter: () => (dlTotal > 0 ? ` [${dlDone + 1}/${dlTotal}]` : ''),
+        progress: text => updateProgress(null, text),
+        activity: setActivity,
+        onInstalled: async (node, destFolder, hadHash) => {
+            await cleanupRemovedFiles(node, destFolder, hadHash).catch(() => {});
+            dlDone++;
+            await saveHash(node.path, node.hash);
+            // ה-zip של "הכל" כולל גם את דורות.csv, ולכן הוא עצמו מעודכן עכשיו
+            if (node.path === LINKS_PATH) await saveFileHash(dorotEntry());
+        },
+        // אב שהורדתו נכשלה והילדים ירדו: לא מסמנים את האב כמעודכן — אין הוכחה שהילדים מכסים את כל תוכנו.
+    });
+}
 
-    const res = await downloadOneItem(node, destFolder);
-    if (res.ok) return { succeeded: 1, failed: [] };
-    if (res.cancelled) return { succeeded: 0, failed: [], cancelled: true };
-
-    const children = currentManifest.filter(c => c.parent === node.path);
-
-    if (children.length) {
-        // כשל כלשהו + יש ילדים — הורד כל ילד בנפרד
-        let succeeded = 0;
-        const failed  = [];
-        let cancelled = false;
-        for (const child of children) {
-            if (cancelRequested) { cancelled = true; break; }
-            const r = await downloadItemRecursive(child, destFolder);
-            succeeded += r.succeeded;
-            failed.push(...r.failed);
-            if (r.cancelled) { cancelled = true; break; }
-        }
-        if (failed.length === 0 && !cancelled) await saveHash(node.path, node.hash);
-        return { succeeded, failed, cancelled };
-    }
-
-    // עלה בלי ילדים — נסה פעם נוספת
-    updateProgress(null, `מנסה שוב: ${node.name}...`);
-    const retry = await downloadOneItem(node, destFolder);
-    if (retry.ok) return { succeeded: 1, failed: [] };
-    if (retry.cancelled) return { succeeded: 0, failed: [], cancelled: true };
-    return { succeeded: 0, failed: [{ name: node.name, msg: retry.msg || res.msg, url: node.downloadUrl }] };
+function downloadItemRecursive(node, destFolder) {
+    return currentEngine().downloadItemRecursive(node, destFolder);
 }
 
 // הורדת פריט בודד
-async function startDownload(node, btn) {
+function startDownload(node, btn) {
+    return withOperation('download', () => runDownload(node, btn));
+}
+
+async function runDownload(node, btn) {
     if (typeof Otzaria === 'undefined') {
         showError('התוסף פועל רק בתוך אוצריא.');
         return;
@@ -1583,8 +1663,7 @@ async function startDownload(node, btn) {
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = 1;
-    cancelRequested = false;
-    showProgress(node.name, 0);
+        showProgress(node.name, 0);
 
     try {
         const { succeeded, failed, cancelled } = await downloadItemRecursive(node, destFolder);
@@ -1631,11 +1710,19 @@ function renderFullLibraryBtn() {
     btn.style.display = 'inline-flex';
 }
 
-async function startDownloadAll(btn) {
+function startDownloadAll(btn) {
+    return withOperation('all', () => runDownloadAll(btn));
+}
+
+async function runDownloadAll(btn) {
     if (typeof Otzaria === 'undefined') {
         showError('הורדת המאגר המלא זמינה רק באוצריא');
         return;
     }
+
+    // היעד נבחר לפני חישוב התוכנית: מצב ההתקנה שייך ליעד, ואין להניח שמה שהורד לתיקייה אחרת קיים כאן.
+    const destFolder = await resolveDestFolder('בחר תיקייה להורדת המאגר המלא');
+    if (!destFolder) return;
 
     const rootItems = booksOnly(currentManifest).filter(item => item.depth === 0);
     if (!rootItems.length) return;
@@ -1652,21 +1739,17 @@ async function startDownloadAll(btn) {
         return;
     }
 
-    const destFolder = await resolveDestFolder('בחר תיקייה להורדת המאגר המלא');
-    if (!destFolder) return;
-
     btn.disabled = true;
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = pending.length;
-    cancelRequested = false;
-
+    
     let totalSucceeded = 0;
     const allFailed = [];
     let wasCancelled = false;
 
     for (let i = 0; i < pending.length; i++) {
-        if (cancelRequested) { wasCancelled = true; break; }
+        if (isCancelled()) { wasCancelled = true; break; }
         const node = pending[i];
         showProgress(`מוריד ${i + 1}/${pending.length}: ${node.name}`, Math.round(i / pending.length * 100));
 
@@ -1697,13 +1780,20 @@ async function startDownloadAll(btn) {
     refreshTree();
 }
 
-async function startDownloadUpdates(btn) {
+function startDownloadUpdates(btn) {
+    return withOperation('updates', () => runDownloadUpdates(btn));
+}
+
+async function runDownloadUpdates(btn) {
     if (typeof Otzaria === 'undefined') {
         showError('עדכון שינויים זמין רק באוצריא');
         return;
     }
 
-    // רק פריטים שהורדו כבר אבל ה-hash השתנה
+    const destFolder = await resolveDestFolder('בחר תיקייה לעדכון הספרים');
+    if (!destFolder) return;
+
+    // רק פריטים שהורדו כבר (ביעד הזה) אבל ה-hash השתנה
     const toUpdate = booksOnly(currentManifest)
         .filter(item => item.depth === 0 && item.hash && itemStatus(item) === 'update')
         .flatMap(updateTargets);
@@ -1713,21 +1803,17 @@ async function startDownloadUpdates(btn) {
         return;
     }
 
-    const destFolder = await resolveDestFolder('בחר תיקייה לעדכון הספרים');
-    if (!destFolder) return;
-
     btn.disabled = true;
     btn.textContent = '...';
     dlDone = 0;
     dlTotal = toUpdate.length;
-    cancelRequested = false;
-
+    
     let totalSucceeded = 0;
     const allFailed = [];
     let wasCancelled = false;
 
     for (let i = 0; i < toUpdate.length; i++) {
-        if (cancelRequested) { wasCancelled = true; break; }
+        if (isCancelled()) { wasCancelled = true; break; }
         const node = toUpdate[i];
         showProgress(`מעדכן ${i + 1}/${toUpdate.length}: ${node.name}`, Math.round(i / toUpdate.length * 100));
 
@@ -1893,10 +1979,11 @@ async function reloadBooksList(btn) {
     const tree = document.getElementById('tree');
     if (tree && loading && !tree.contains(loading)) tree.innerHTML = '';
 
-    booted = false;
     expandedPaths = new Set();
     filterNewOnly = false;
-    await boot({});
+    removalsPromise = null;
+    txtState = 'idle';
+    await ensureTxtInitialized();
 }
 
 // ─── ערכת נושא ─────────────────────────────────────────────────────
