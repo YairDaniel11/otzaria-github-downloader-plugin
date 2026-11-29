@@ -1,0 +1,51 @@
+name: Tests
+
+# בדיקות קצרות ב-PR ובדחיפה. אין כאן פרסום: הוא נשאר ב-release.yml.
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  js:
+    name: JavaScript tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: node --test
+        run: node --test tests/*.test.js
+
+  python-vectors:
+    name: vectors-installer tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect changes in the vectors tool
+        id: changed
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || ! git cat-file -e "$base" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$base" HEAD | grep -q '^tools/vectors-installer/'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.changed.outputs.run == 'true'
+        with:
+          python-version: '3.12'
+      - name: Run tests
+        if: steps.changed.outputs.run == 'true'
+        working-directory: tools/vectors-installer
+        run: |
+          pip install zstandard cryptography
+          python -m unittest -v

@@ -30,6 +30,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # בדיקות הפרויקט לפני האימות והפרסום: כשל כאן עוצר את השחרור.
+      - name: Run project tests
+        run: node --test tests/*.test.js
+
       - name: Read version from manifest
         id: v
         run: |
