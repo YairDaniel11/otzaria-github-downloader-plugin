@@ -59,7 +59,7 @@ def run_gui():
     root.geometry("560x480")
     font = ("Segoe UI", 11)
     q = queue.Queue()
-    state = {"cancel": False, "busy": False}
+    state = {"cancel": False, "busy": False, "polling": False}
 
     def label(text, **kw):
         kw.setdefault("font", font)
@@ -97,15 +97,18 @@ def run_gui():
                             + "".join(traceback.format_exception_only(type(e), e)).strip(), None))
 
     def poll():
+        state["polling"] = False
+        last_status = None
         try:
             while True:
                 kind, text, frac = q.get_nowait()
                 if kind == "status":
-                    status.set(text)
-                    stat_lbl.config(fg="#1a5fb4")
-                    if frac is not None:
-                        bar["value"] = frac * 1000
-                elif kind == "done":
+                    last_status = (text, frac)   # מאחדים עדכוני התקדמות: מציירים רק את האחרון בסבב
+                    continue
+                if last_status:
+                    flush_status(*last_status)
+                    last_status = None
+                if kind == "done":
                     finish()
                     if text == "installed":
                         status.set("הוקטורים כבר מותקנים. אין צורך לעשות דבר.")
@@ -121,7 +124,23 @@ def run_gui():
                     stat_lbl.config(fg="#b00020")
         except queue.Empty:
             pass
-        root.after(200, poll)
+        if last_status:
+            flush_status(*last_status)
+        # אין polling כשהכלי במנוחה: הלולאה ממשיכה רק בזמן עבודה (או כשנשארו הודעות בתור)
+        if state["busy"] or not q.empty():
+            state["polling"] = True
+            root.after(200, poll)
+
+    def flush_status(text, frac):
+        status.set(text)
+        stat_lbl.config(fg="#1a5fb4")
+        if frac is not None:
+            bar["value"] = frac * 1000
+
+    def ensure_polling():
+        if not state["polling"]:
+            state["polling"] = True
+            root.after(200, poll)
 
     def finish():
         state["busy"] = False
@@ -149,6 +168,7 @@ def run_gui():
         cancel_btn.config(state="normal")
         bar["value"] = 0
         threading.Thread(target=worker, args=(vdir,), daemon=True).start()
+        ensure_polling()
 
     def cancel():
         state["cancel"] = True
@@ -156,7 +176,6 @@ def run_gui():
 
     btn.config(command=start)
     cancel_btn.config(command=cancel)
-    root.after(200, poll)
     root.mainloop()
 
 

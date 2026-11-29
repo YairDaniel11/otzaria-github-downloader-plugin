@@ -258,6 +258,95 @@ class Failures(Base):
         self.assert_untouched(old)
 
 
+class Streaming(Base):
+    """סעיפים 17-19: סריקה במקטעים, גבולות תוך כדי הורדה/פריסה, וניסיונות חוזרים."""
+
+    def _seg_with_names(self, names):
+        h = header(NEW_ID, names=names)
+        p = self.tmp / "seg.oxv"
+        p.write_bytes(h)
+        hd = core.read_header(p)
+        return {"file": "seg.oxv"}, hd
+
+    def test_has_repo_books_marker_across_chunk_boundary(self):
+        needle = f"db:{core.SLUG}:".encode()
+        for chunk in (7, 16, 64):
+            for pad in range(0, 40):
+                names = b"x" * pad + needle + b"1" + b"y" * 10
+                seg, hd = self._seg_with_names(names)
+                self.assertTrue(core.has_repo_books(self.tmp, seg, hd, chunk=chunk), (chunk, pad))
+
+    def test_has_repo_books_absent_and_beyond_old_cap(self):
+        seg, hd = self._seg_with_names(b"x" * 5000)
+        self.assertFalse(core.has_repo_books(self.tmp, seg, hd, chunk=64))
+        # סמן אחרי מיקום גדול בהרבה מגודל המקטע: עדיין מזוהה, כי אין תקרת קריאה (הגודל נקבע לפי החלון, לא לפי האזור)
+        needle = f"db:{core.SLUG}:".encode()
+        seg, hd = self._seg_with_names(b"x" * 300000 + needle + b"9")
+        self.assertTrue(core.has_repo_books(self.tmp, seg, hd, chunk=1024))
+
+    def test_has_repo_books_cancel(self):
+        seg, hd = self._seg_with_names(b"x" * 5000)
+        with self.assertRaises(core.Cancelled):
+            core.has_repo_books(self.tmp, seg, hd, chunk=64, cancel=lambda: True)
+
+    def test_decompress_stops_at_expected_size(self):
+        data = b"a" * (3 << 20)
+        z = self.tmp / "d.zst"
+        z.write_bytes(zstandard.ZstdCompressor().compress(data))
+        dst = self.tmp / "out"
+        wrote = []
+        with self.assertRaises(core.InstallError):
+            core.decompress_zst([z], dst, hashlib.sha256(data).hexdigest(), 1 << 20, lambda *a: wrote.append(1), lambda: False)
+        self.assertLessEqual(dst.stat().st_size, 1 << 20)   # לא נכתב מעבר לגבול
+
+    def test_download_no_sleep_after_last_attempt_and_cancel_in_backoff(self):
+        sleeps = []
+        orig = core.time.sleep
+        core.time.sleep = lambda s: sleeps.append(s)
+        self.addCleanup(setattr, core.time, "sleep", orig)
+        dest = self.tmp / "f.bin"
+        with self.assertRaises(core.InstallError):
+            core.download_file("http://127.0.0.1:9/x", dest, 10, "0" * 64, lambda *a: None, lambda: False, attempts=1)
+        self.assertEqual(sleeps, [])   # ניסיון יחיד שנכשל: אין המתנה אחריו
+        n = {"calls": 0}
+
+        def cancel():
+            n["calls"] += 1
+            return n["calls"] > 3   # מבטלים בזמן ההמתנה שבין הניסיונות
+        with self.assertRaises(core.Cancelled):
+            core.download_file("http://127.0.0.1:9/x", dest, 10, "0" * 64, lambda *a: None, cancel, attempts=3)
+
+    def test_download_rejects_oversize_before_writing_it_all(self):
+        import http.server
+        import threading
+        body = b"z" * (4 << 20)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        orig = core.time.sleep
+        core.time.sleep = lambda s: None
+        self.addCleanup(setattr, core.time, "sleep", orig)
+        dest = self.tmp / "g.bin"
+        with self.assertRaises(core.InstallError):
+            core.download_file(f"http://127.0.0.1:{srv.server_address[1]}/x", dest, 1 << 20, "0" * 64,
+                               lambda *a: None, lambda: False, attempts=2)
+        self.assertFalse(dest.exists())
+        self.assertFalse(Path(str(dest) + ".part").exists())
+
+
 class Signature(unittest.TestCase):
     def setUp(self):
         self.key = Ed25519PrivateKey.generate()

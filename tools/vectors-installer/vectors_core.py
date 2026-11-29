@@ -254,15 +254,34 @@ def is_ours(seg):
     return (seg.get("provenance") or {}).get("worker", {}).get("backend", "").startswith(OURS)
 
 
-def has_repo_books(vdir, seg, header, slug=SLUG):
-    """האם המקטע כבר מכיל וקטורים של ספרי המאגר (שמות db:<slug>:<id>). נבדק בקטע שמות הספרים בלבד."""
+SCAN_CHUNK = 4 << 20
+
+
+def has_repo_books(vdir, seg, header, slug=SLUG, cancel=lambda: False, chunk=SCAN_CHUNK):
+    """האם המקטע כבר מכיל וקטורים של ספרי המאגר (שמות db:<slug>:<id>). נבדק בקטע שמות הספרים בלבד.
+    סריקה במקטעים עם חפיפה של (אורך הסמן - 1) בתים, כך שסמן שנחצה בגבול מקטע מזוהה, בלי תקרה על גודל האזור,
+    וזיכרון העבודה תלוי בגודל המקטע ולא בגודל אזור השמות. ניתנת לביטול."""
     needle = f"db:{slug}:".encode()
     s = next((x for x in header["sections"] if x["kind"] == BOOK_NAMES), None)
     if not s or s["len"] <= 0:
         return False
+    keep = len(needle) - 1
+    remaining = s["len"]
+    tail = b""
     with open(Path(vdir) / seg["file"], "rb") as f:
         f.seek(s["off"])
-        return needle in f.read(min(s["len"], 256 << 20))
+        while remaining > 0:
+            if cancel():
+                raise Cancelled()
+            b = f.read(min(chunk, remaining))
+            if not b:
+                break
+            remaining -= len(b)
+            window = tail + b
+            if needle in window:
+                return True
+            tail = window[-keep:] if keep else b""
+    return False
 
 
 class SetLock:
@@ -414,7 +433,7 @@ def fetch_manifest(get=http_get):
 
 # ------------------------------------------------------------------ בדיקות מקדימות
 
-def check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines=None):
+def check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines=None, cancel=lambda: False):
     """זורקת InstallError עם הסבר, או מחזירה 'installed' אם הסגמנט הזה כבר מותקן, או None אם אפשר להתקין."""
     doc = live.doc
     if doc["identity_digest"] != man["identityDigest"] or doc["codec_params_sha256"] != man["codecParamsSha256"]:
@@ -434,7 +453,7 @@ def check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines
         if is_ours(s):
             raise InstallError("כבר הותקנו אצלכם וקטורים של הגרסה הקודמת. עדכון לגרסה חדשה עדיין לא נתמך בכלי הזה, "
                                "כדי לא לפגוע בסט.")
-        if has_repo_books(vdir, s, h):
+        if has_repo_books(vdir, s, h, cancel=cancel):
             raise InstallError("אוצריא כבר מכילה וקטורים לספרי המאגר (כנראה שהוכללו בהתקנה קודמת ואוצריא איחדה אותם). "
                                "אין צורך להתקין שוב.")
     need = sum(e["size"] for e in man["files"]) + man["segment"]["size"] + (512 << 20)
@@ -445,11 +464,27 @@ def check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines
 
 # ------------------------------------------------------------------ הורדה ופריסה
 
+def _sleep_cancellable(seconds, cancel, step=0.2):
+    """המתנה שנקטעת בביטול (מחזירה False אם בוטלה)."""
+    end = time.monotonic() + seconds
+    while True:
+        if cancel():
+            return False
+        left = end - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(step, left))
+
+
 def download_file(url, dest, size, sha, progress, cancel, attempts=4):
-    """הורדה לקובץ .part ושינוי שם רק כשהגודל וה-sha256 נכונים. השרת לא תומך בהמשך, ולכן כל ניסיון מתחיל מחדש."""
+    """הורדה לקובץ .part ושינוי שם רק כשהגודל וה-sha256 נכונים. השרת לא תומך בהמשך, ולכן כל ניסיון מתחיל מחדש.
+    הגודל נאכף תוך כדי ההורדה: חריגה מהגודל הצפוי נעצרת לפני כתיבת הבתים העודפים. אין המתנה אחרי הניסיון האחרון,
+    ההמתנה בין ניסיונות ניתנת לביטול, ואין בקשה חדשה אחרי ביטול."""
     part = Path(str(dest) + ".part")
     last = None
     for i in range(1, attempts + 1):
+        if cancel():
+            raise Cancelled()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "otzaria-vectors-installer"})
             h, n = hashlib.sha256(), 0
@@ -460,6 +495,8 @@ def download_file(url, dest, size, sha, progress, cancel, attempts=4):
                     b = r.read(1 << 20)
                     if not b:
                         break
+                    if n + len(b) > size:
+                        raise InstallError("הקובץ שירד גדול מהצפוי, ולכן ההורדה נעצרה.")
                     out.write(b)
                     h.update(b)
                     n += len(b)
@@ -476,7 +513,8 @@ def download_file(url, dest, size, sha, progress, cancel, attempts=4):
             part.unlink(missing_ok=True)
             if isinstance(e, urllib.error.HTTPError) and e.code == 404:
                 raise InstallError("קובץ הוקטורים לא נמצא בגיטאב (ייתכן שהוא עדיין לא פורסם). נסו שוב מאוחר יותר.")
-            time.sleep(3 * i)
+            if i < attempts and not _sleep_cancellable(3 * i, cancel):
+                raise Cancelled()
     raise InstallError(f"ההורדה נכשלה אחרי {attempts} ניסיונות. בדקו את החיבור ונסו שוב. ({last})")
 
 
@@ -517,6 +555,8 @@ def decompress_zst(parts, dst, sha, size, progress, cancel):
             for chunk in iter(lambda: r.read(8 << 20), b""):
                 if cancel():
                     raise Cancelled()
+                if n + len(chunk) > size:   # לא כותבים מעבר לגודל הצפוי
+                    raise InstallError("הקובץ אחרי הפריסה גדול מהצפוי. ההתקנה נעצרה ושום דבר לא שונה.")
                 out.write(chunk)
                 h.update(chunk)
                 n += len(chunk)
@@ -539,7 +579,7 @@ def run(vdir, man, have_db_version, report, cancel=lambda: False, files_dir=None
     live = LiveSet(vdir)
     if free_bytes is None:
         free_bytes = shutil.disk_usage(vdir).free
-    if check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines) == "installed":
+    if check_preconditions(man, live, have_db_version, free_bytes, vdir, have_lines, cancel) == "installed":
         return "installed"
     seg = man["segment"]
     work = vdir / "personal-vectors-download"
