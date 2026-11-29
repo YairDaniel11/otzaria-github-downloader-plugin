@@ -7,7 +7,7 @@
   "author": "Yair Daniel",
   "stability": "beta",
   "entrypoint": "index.html",
-  "minAppVersion": "0.9.97",
+  "minAppVersion": "0.9.98.1",
   "sdkVersion": "1.x",
   "permissions": [
     "network.access",
